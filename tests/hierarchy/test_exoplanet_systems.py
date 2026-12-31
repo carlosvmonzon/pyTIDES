@@ -1,5 +1,5 @@
 """
-tests/test_exoplanet_systems.py
+tests/hierarchy/test_exoplanet_systems.py
 
 Real multi-star exoplanet systems, mapped onto the hierarchy catalog in
 src/exotides/hierarchy.py, integrated and rendered with src/exotides/plotting.py.
@@ -14,12 +14,20 @@ precision reference -- do not use these numbers for anything scientific.
 """
 
 import math
+import sys
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 
-from helpers import PYTHON_DIR, solve_and_plot_hierarchy
 from exotides.hierarchy import HierarchicalSystemTemplates
+
+# tests/ on sys.path for the shared helpers package, also when this file runs as a script.
+_TESTS_DIR = str(Path(__file__).resolve().parents[1])
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from helpers import PYTHON_DIR, solve_and_plot_hierarchy  # noqa: E402
 
 G_AU_MSUN_YR = 4.0 * math.pi ** 2
 

@@ -65,6 +65,9 @@ ignore = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# tests/ itself on sys.path, for the shared tests/helpers package of the
+# test files in the subject subfolders.
+pythonpath = ["tests"]
 filterwarnings = [
     # Test functions here intentionally return data (e.g. an error/diff
     # value, a diagnostics dict) so tests/*.py's main() can reuse it when

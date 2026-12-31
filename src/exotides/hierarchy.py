@@ -36,25 +36,35 @@ You should have received a copy of the GNU General Public License along
 with pyTIDES. If not, see <https://www.gnu.org/licenses/>.
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import functools
 import warnings
 
 import numpy as np
 
-from .core import TidesSolver
+from .core import TidesSolver, dd_context, resolve_precision, to_mpfr
+from .forces import append_force_params, make_nbody_mincseries
+from .jacobi import JacobiTransform, make_jacobi_mincseries
 from .nbody import nbody_mincseries, nbody_pn_mincseries
 from .orbital import HierarchicalSystem
-from .relativity import append_pn_params, warn_pn_quality
+from .relativity import append_pn_params, eih_mincseries, warn_pn_quality
+from .zonal import append_zonal_params, zonal_param_count, zonal_structure
 
-# Taylor-series generator for each ``physics`` choice. physics="pn" also
-# needs the speed of light (``speed_of_light`` in solve_nbody/
+# Taylor-series generator for each ``physics`` choice. physics="pn" (pairwise
+# dominant-mass 1PN) and physics="eih" (full 1PN, Einstein-Infeld-Hoffmann)
+# also need the speed of light (``speed_of_light`` in solve_nbody/
 # solve_hierarchy), in the same units as G, lengths and masses -- there is
 # no universal default, so callers must pass one explicitly.
 _PHYSICS_GENERATORS = {
     "newtonian": nbody_mincseries,
     "pn": nbody_pn_mincseries,
+    "eih": eih_mincseries,
 }
+_RELATIVISTIC = ("pn", "eih")
+
+# Integration coordinates offered by solve_nbody/solve_hierarchy.
+COORDINATES = ("barycentric", "jacobi")
 
 
 MAX_STARS = 3
@@ -389,7 +399,8 @@ class HierarchicalSystemTemplates:
         Build a ``HierarchicalSystem`` from a semantic template.
 
         ``elements`` may be a sequence with one entry per body, where
-        ``elements[0]`` is ignored, or a dict keyed by body index.
+        ``elements[0]`` is ignored, or a dict keyed by body index. The
+        system's ``generate()`` returns the bodies in the same order.
         """
         template = cls.get(key)
         cls.validate(template)
@@ -403,7 +414,7 @@ class HierarchicalSystemTemplates:
         elif len(names) != n_bodies:
             raise ValueError(f"{key} requires {n_bodies} names, got {len(names)}")
 
-        system = HierarchicalSystem(G=G)
+        system = HierarchicalSystem(G=G, order="added")
         for body_idx in range(n_bodies):
             body_elements = None if body_idx == 0 else cls._body_elements(elements, body_idx)
             if template.body_types[body_idx] == "moon":
@@ -428,7 +439,8 @@ class HierarchicalSystemTemplates:
         p_init : ndarray, shape (1+N,)
             N-body parameter vector ``[G, m0, m1, ...]``.
         nodes : list
-            Ordered hierarchy nodes matching the state-vector order.
+            Hierarchy nodes in the same order. It is that of the template
+            (``masses``, ``elements``) everywhere.
         """
         if elements is None:
             elements = cls.default_elements(key, masses=masses)
@@ -442,6 +454,8 @@ class HierarchicalSystemTemplates:
         *,
         physics="newtonian",
         use_numba=None,
+        oblateness=None,
+        forces=None,
         tolrel=1e-12,
         tolabs=1e-12,
         maxord=32,
@@ -449,14 +463,24 @@ class HierarchicalSystemTemplates:
         nordinc=5,
         defect_error_control=False,
         stepsize_controller="original",
+        order_rule="jorba-zou",
     ):
         """
         Create a ``TidesSolver`` configured for the selected hierarchy.
 
+        ``order_rule`` is passed to ``TidesSolver`` (``"jorba-zou"`` or the C
+        TIDES ``"tides"``; see its docstring). The solver integrates
+        barycentric coordinates; ``solve_nbody``/``solve_hierarchy`` can
+        integrate Jacobi coordinates instead (``coordinates="jacobi"``),
+        which need the masses and elements and so are not offered here (see
+        exotides/jacobi.py to build such a solver directly).
+
         ``physics`` selects the Taylor-series generator: ``"newtonian"``
-        (default, ``nbody_mincseries``) or ``"pn"`` (``nbody_pn_mincseries``,
+        (default, ``nbody_mincseries``), ``"pn"`` (``nbody_pn_mincseries``,
         the pairwise "dominant mass" 1PN correction -- see
-        ``exotides/relativity.py``). ``"pn"`` requires one extra trailing
+        ``exotides/relativity.py``) or ``"eih"`` (``eih_mincseries``, the
+        full 1PN Einstein-Infeld-Hoffmann equations, valid for any mass
+        ratio -- also in ``exotides/relativity.py``). ``"pn"`` and ``"eih"`` require one extra trailing
         parameter (the speed of light) appended to ``p_init``; see
         ``solve_nbody``'s ``speed_of_light`` argument for the convenience
         wrapper, or append it yourself via
@@ -465,11 +489,31 @@ class HierarchicalSystemTemplates:
         and the mass parameter vector -- it's the same for every physics
         choice.
 
-        ``use_numba`` is passed straight through to ``nbody_mincseries`` (see
-        its docstring): ``None`` auto-detects (the default), ``True``/``False``
-        force the Numba or pure-Python core respectively. Only meaningful for
-        ``physics="newtonian"``; the 1PN generator has no Numba path, so
-        passing it with ``physics="pn"`` raises.
+        ``oblateness`` makes some bodies oblate (zonal harmonics J2, J3, ...), e.g.
+        ``{1: {"J2": 1e-3, "radius": 5e-4, "i": 0.4, "lan": 0.0}}`` -- see
+        exotides/zonal.py for the model, the keys and the parameter layout.
+        It works with every ``physics`` choice (the zonal terms are added to
+        the Newtonian, pairwise-1PN or EIH accelerations) through the
+        generator of ``exotides.zonal.make_zonal_mincseries``. When calling this
+        solver directly, append its block to ``p_init`` with
+        ``exotides.zonal.append_zonal_params``, after the speed of light if any
+        (``solve_nbody`` does both for you).
+
+        ``forces`` adds user-defined accelerations (a sequence of
+        ``exotides.forces.Force``), with any ``physics`` and ``oblateness``;
+        their parameters go at the end of ``p_init``
+        (``exotides.forces.append_force_params``, done by ``solve_nbody``).
+
+        ``use_numba``: ``None`` auto-detects (the default), ``True``/``False``
+        force the compiled or pure-Python core, and ``"scalar"``/
+        ``"vectorized"`` one of the two versions of the compiled one, which
+        give the same results (see ``nbody_mincseries`` and
+        ``make_mincseries``). Plain Newtonian gravity uses
+        the hand-written ``nbody_mincseries`` (and its Numba core); every
+        other combination (``physics="pn"``/``"eih"``, ``oblateness``,
+        ``forces``) uses the generator of
+        ``exotides.forces.make_nbody_mincseries``, compiled by the Numba tape
+        interpreter of exotides/generic/_fast_tape.py.
 
         This returns a plain ``TidesSolver`` -- there's no ``is_mpfr``
         parameter here (or on ``solve_nbody``): that's the one thing
@@ -488,14 +532,22 @@ class HierarchicalSystemTemplates:
         """
         if physics not in _PHYSICS_GENERATORS:
             raise ValueError(f"Unknown physics: {physics!r} (expected one of {sorted(_PHYSICS_GENERATORS)})")
-        if use_numba is not None and physics != "newtonian":
-            raise ValueError("use_numba is only meaningful for physics='newtonian' -- the 1PN generator has no Numba-accelerated path")
 
         template = cls.get(key)
-        extra_params = 1 if physics == "pn" else 0
-        mincseries_func = _PHYSICS_GENERATORS[physics]
-        if use_numba is not None:
-            mincseries_func = functools.partial(mincseries_func, use_numba=use_numba)
+        relativity = physics if physics in _RELATIVISTIC else None
+        forces = tuple(forces or ())
+        oblate = zonal_structure(oblateness or (), template.n_bodies)
+        extra_params = ((1 if relativity else 0) + zonal_param_count(oblate)
+                        + sum(force.n_params for force in forces))
+        if relativity is None and not oblate and not forces:
+            mincseries_func = nbody_mincseries
+            if use_numba is not None:
+                mincseries_func = functools.partial(mincseries_func, use_numba=use_numba)
+        else:
+            mincseries_func = make_nbody_mincseries(
+                template.n_bodies, relativity=relativity, oblate=oblate,
+                forces=forces, use_numba=use_numba,
+            )
         return TidesSolver(
             mincseries_func=mincseries_func,
             nvar=6 * template.n_bodies,
@@ -507,7 +559,91 @@ class HierarchicalSystemTemplates:
             nordinc=nordinc,
             defect_error_control=defect_error_control,
             stepsize_controller=stepsize_controller,
+            order_rule=order_rule,
         )
+
+    @classmethod
+    def _mpfr_system(cls, key, masses, elements, G, names):
+        """
+        ``build`` with every input converted to ``gmpy2.mpfr`` at the current
+        precision, so that the initial conditions carry all its digits. Floats
+        are read as the decimals they print as (``exotides.core.to_mpfr``).
+        The default elements are the float64 ones, whatever the precision.
+        """
+        if elements is None:
+            elements = cls.default_elements(key, masses=[float(m) for m in masses])
+        items = elements.items() if isinstance(elements, dict) else enumerate(elements)
+        converted = {
+            idx: None if el is None else {name: to_mpfr(value) for name, value in el.items()}
+            for idx, el in items
+        }
+        return cls.build(key, [to_mpfr(m) for m in masses], converted, G=to_mpfr(G), names=names)
+
+    @classmethod
+    def _build_system(cls, key, masses, elements, G, names, oblateness, mpfr_inputs):
+        """``(system, oblateness)``, in ``gmpy2.mpfr`` with ``mpfr_inputs`` (spin axes included)."""
+        if not mpfr_inputs:
+            if elements is None:
+                elements = cls.default_elements(key, masses=masses)
+            return cls.build(key, masses, elements, G=G, names=names), oblateness
+        if oblateness:
+            oblateness = {
+                idx: {name: [to_mpfr(x) for x in value] if name == "axis" else to_mpfr(value)
+                      for name, value in spec.items()}
+                for idx, spec in oblateness.items()
+            }
+        return cls._mpfr_system(key, masses, elements, G, names), oblateness
+
+    @classmethod
+    def _run_template(cls, key, masses, *, tini, tend, dt, times, precision, is_mpfr, tolrel, tolabs, maxord, **options):
+        """``solve_nbody`` and ``solve_hierarchy``: the run built by ``_build_nbody_run``, in any precision."""
+        is_mpfr = resolve_precision(precision, is_mpfr)
+        is_dd = precision == "dd"
+        if is_dd and options["use_numba"] is False:
+            raise ValueError("precision='dd' is compiled with Numba: use_numba=False is not possible")
+        if is_dd and isinstance(options["use_numba"], str):
+            raise ValueError(f"use_numba={options['use_numba']!r} picks a double precision core: "
+                             "it is not possible with precision='dd'")
+        default_tol = 1e-30 if is_dd else 1e-12
+        with dd_context() if is_dd else nullcontext():
+            high = precision in ("dd", "mpfr")
+            v_init, p_init, nodes, solver, to_solver, to_output = cls._build_nbody_run(
+                key, masses, tolrel=default_tol if tolrel is None else tolrel,
+                tolabs=default_tol if tolabs is None else tolabs,
+                maxord=(60 if is_dd else 32) if maxord is None else maxord, mpfr_inputs=high, **options)
+            solver.precision, solver.is_mpfr = precision, is_mpfr
+            if high:
+                tini, tend, dt = to_mpfr(tini), to_mpfr(tend), to_mpfr(dt)
+                times = None if times is None else [to_mpfr(t) for t in times]
+            elif is_mpfr:
+                # Convert first, as TidesSolver itself would, so that a change
+                # of coordinates is made at the working precision.
+                v_init = np.array([to_mpfr(x) for x in v_init], dtype=object)
+            grid = dict(tend=tend, dt=dt) if times is None else dict(times=times)
+            t_hist, states = solver.solve(to_solver(v_init), p_init, tini=tini, **grid)
+            return t_hist, to_output(states), p_init, nodes
+
+    @classmethod
+    def _check_physics(cls, key, masses, physics, speed_of_light, names=None, stacklevel=3):
+        """Raise for an invalid ``physics``, and warn if "pn" is a poor model for the masses."""
+        if physics not in _PHYSICS_GENERATORS:
+            raise ValueError(f"Unknown physics: {physics!r} (expected one of {sorted(_PHYSICS_GENERATORS)})")
+        if physics in _RELATIVISTIC and speed_of_light is None:
+            raise ValueError(f"physics={physics!r} requires speed_of_light")
+        if physics == "pn":
+            # The names used in the system (and in any figure legend).
+            names = names if names is not None else cls.get(key).default_names
+            warn_pn_quality(masses, names=names, system_label=key, stacklevel=stacklevel)
+
+    @staticmethod
+    def _append_physics_params(p_init, physics, speed_of_light, oblateness, forces):
+        """``[G, masses]`` followed by the parameters of everything else, in the order of exotides/forces.py."""
+        n_bodies = len(p_init) - 1
+        if physics in _RELATIVISTIC:
+            p_init = append_pn_params(p_init, speed_of_light)
+        if oblateness:
+            p_init = append_zonal_params(p_init, oblateness, n_bodies=n_bodies)
+        return append_force_params(p_init, forces) if forces else p_init
 
     @classmethod
     def _build_nbody_run(
@@ -521,6 +657,8 @@ class HierarchicalSystemTemplates:
         physics="newtonian",
         use_numba=None,
         speed_of_light=None,
+        oblateness=None,
+        forces=None,
         tolrel=1e-12,
         tolabs=1e-12,
         maxord=32,
@@ -528,54 +666,64 @@ class HierarchicalSystemTemplates:
         nordinc=5,
         defect_error_control=False,
         stepsize_controller="original",
+        order_rule="jorba-zou",
+        coordinates="barycentric",
+        mpfr_inputs=False,
     ):
         """
         Shared prep for ``solve_nbody``/``solve_hierarchy``: initial
         conditions plus a configured (but not yet run) ``TidesSolver`` --
-        everything both need except the choice of *whether*/*how* to call
-        ``.solve()``, which differs only in the single-body edge case (see
-        ``solve_nbody``) and ``is_mpfr`` (``TidesSolver``-only, see
-        ``make_nbody_solver``).
+        everything both need except how to call ``.solve()``, which
+        differs only in ``precision`` and ``is_mpfr`` (``TidesSolver``-only,
+        see ``make_nbody_solver``). With ``mpfr_inputs`` the initial conditions
+        are computed in ``gmpy2.mpfr`` (see ``_mpfr_system``).
 
         Returns
         -------
-        v_init, p_init, nodes, solver
+        v_init, p_init, nodes, solver, to_solver, to_output
+            ``to_solver`` turns the barycentric ``v_init`` into the initial
+            state in the integration coordinates and ``to_output`` turns the
+            solver's states back into barycentric ones (both the identity
+            for ``coordinates="barycentric"``).
         """
         template = cls.get(key)
         print(f"Hierarchical system: {template.key} ({template.title})")
 
-        if physics == "pn" and speed_of_light is None:
-            raise ValueError("physics='pn' requires speed_of_light")
-        if physics == "pn":
-            # Same fallback as build() below -- so the pair labels in this
-            # warning match the body names actually used in the system
-            # (and in any figure legend), instead of generic "body N".
-            warn_names = names if names is not None else template.default_names
-            warn_pn_quality(masses, names=warn_names, system_label=key, stacklevel=4)
+        if coordinates not in COORDINATES:
+            raise ValueError(f"coordinates must be one of {COORDINATES}, got {coordinates!r}")
+        cls._check_physics(key, masses, physics, speed_of_light, names, stacklevel=6)
 
-        v_init, p_init, nodes = cls.initial_conditions(
-            key,
-            masses,
-            elements=elements,
-            G=G,
-            names=names,
-        )
-        if physics == "pn":
-            p_init = append_pn_params(p_init, speed_of_light)
+        system, oblateness = cls._build_system(key, masses, elements, G, names, oblateness, mpfr_inputs)
+        v_init, p_init, nodes = system.generate()
+        p_init = cls._append_physics_params(p_init, physics, speed_of_light, oblateness, forces)
 
-        solver = cls.make_nbody_solver(
-            key,
-            physics=physics,
-            use_numba=use_numba,
-            tolrel=tolrel,
-            tolabs=tolabs,
-            maxord=maxord,
-            minord=minord,
-            nordinc=nordinc,
-            defect_error_control=defect_error_control,
-            stepsize_controller=stepsize_controller,
-        )
-        return v_init, p_init, nodes, solver
+        settings = dict(tolrel=tolrel, tolabs=tolabs, maxord=maxord, minord=minord, nordinc=nordinc,
+                        defect_error_control=defect_error_control,
+                        stepsize_controller=stepsize_controller, order_rule=order_rule)
+        if coordinates == "jacobi":
+            # Jacobi vectors of the same binary tree of subsystems that
+            # placed the bodies, each with its own error-control group.
+            transform = JacobiTransform.from_system(system, nodes)
+            relativity = physics if physics in _RELATIVISTIC else None
+            forces = tuple(forces or ())
+            oblate = zonal_structure(oblateness or (), template.n_bodies)
+            if relativity is None and not oblate and not forces:
+                series = make_jacobi_mincseries(transform, use_numba=use_numba)
+            else:
+                # Traced generator (exotides.forces.jacobi_nbody_rhs), with
+                # the same parameters as the barycentric one.
+                series = make_nbody_mincseries(
+                    template.n_bodies, relativity=relativity, oblate=oblate,
+                    forces=forces, use_numba=use_numba, orbits=transform.orbits,
+                )
+            solver = TidesSolver(mincseries_func=series, nvar=6 * template.n_bodies, npar=len(p_init),
+                                 error_groups=transform.error_groups(), **settings)
+            return v_init, p_init, nodes, solver, transform.to_jacobi, transform.to_barycentric
+
+        solver = cls.make_nbody_solver(key, physics=physics, use_numba=use_numba,
+                                       oblateness=oblateness, forces=forces, **settings)
+        identity = lambda states: states  # noqa: E731
+        return v_init, p_init, nodes, solver, identity, identity
 
     @classmethod
     def solve_nbody(
@@ -592,40 +740,90 @@ class HierarchicalSystemTemplates:
         physics="newtonian",
         use_numba=None,
         speed_of_light=None,
-        tolrel=1e-12,
-        tolabs=1e-12,
-        maxord=32,
+        oblateness=None,
+        forces=None,
+        tolrel=None,
+        tolabs=None,
+        maxord=None,
         minord=8,
         nordinc=5,
         defect_error_control=False,
         stepsize_controller="original",
+        order_rule="jorba-zou",
+        coordinates="barycentric",
+        precision=None,
+        times=None,
     ):
         """
-        Build and integrate one hierarchy as an N-body problem, in double
-        precision.
+        Build and integrate one hierarchy as an N-body problem.
+
+        ``precision`` selects the arithmetic:
+
+        - ``None`` (default) or ``"double"``: float64 (``None`` follows
+          ``gmpy2.mpfr`` inputs if there are any).
+        - ``"dd"``: double-double, ~32 digits, compiled with Numba
+          (``exotides.integrators.doubledouble``), with any ``physics``,
+          ``oblateness`` and ``coordinates``. User ``forces`` may use
+          ``+ - * /`` and integer or half-integer powers.
+        - ``"mpfr"``: ``gmpy2`` at the precision of its current context
+          (``gmpy2.get_context().precision``), with every option.
+
+        With ``"dd"`` and ``"mpfr"`` the masses, elements, ``G`` and times are
+        read as the decimals written (0.1 is 1/10) and the initial conditions
+        are computed in ``mpfr`` too, so both solve the same problem; times,
+        states and ``p_init`` come back as ``gmpy2.mpfr`` (128 bits for
+        ``"dd"``) and both need gmpy2. Set ``gmpy2.get_context().precision``
+        to at least 128 before computing with double-double results:
+        operations are rounded to the context's precision, 53 bits by default.
+
+        ``times`` gives the output times one by one, in order, instead of
+        ``tend`` and ``dt`` (which are then not used): the states returned
+        are those at these times only (``TidesSolver.solve``).
+
+        ``tolrel``, ``tolabs`` and ``maxord`` default to 1e-12, 1e-12 and 32,
+        and to 1e-30, 1e-30 and 60 with ``"dd"``. With ``"mpfr"`` they must be
+        chosen to match the precision.
+
+        ``coordinates="jacobi"`` integrates the hierarchical Jacobi vectors
+        of the system (exotides/jacobi.py) -- the barycentre and the
+        relative vector of every orbit of the hierarchy -- with one
+        error-control group per vector, so that a tight inner orbit is
+        integrated on its own scale instead of as the difference of two
+        large barycentric vectors. The returned states are converted back
+        to barycentric coordinates either way. Any ``physics``,
+        ``oblateness`` and ``forces`` can be combined with it: the pair
+        separations come from the Jacobi vectors, the Newtonian part is
+        applied pair by pair, and the other terms are computed for the
+        bodies and mapped to the Jacobi vectors
+        (``exotides.forces.jacobi_nbody_rhs``). In a triple with an inner
+        binary 800 times faster than the outer orbit, at tolerance 1e-15, it
+        conserves the energy 20 times better than ``"barycentric"``, the
+        default. ``order_rule`` is passed to ``TidesSolver``.
 
         ``physics="pn"`` adds the pairwise "dominant mass" 1PN correction
-        (``exotides/relativity.py``) and requires ``speed_of_light`` (in the
-        same length/time units as everything else -- there's no universal
-        default since ``G`` itself is a free unit choice here).
+        (``exotides/relativity.py``) and ``physics="eih"`` uses the full 1PN
+        Einstein-Infeld-Hoffmann equations instead (also in ``exotides/relativity.py``;
+        valid for comparable masses, but slower). Both require
+        ``speed_of_light`` (in the same length/time units as everything
+        else -- there's no universal default since ``G`` itself is a free
+        unit choice here).
 
-        ``use_numba`` picks whether the Numba-JIT core is used for
-        ``physics="newtonian"`` (``None`` auto-detects; see
-        ``nbody_mincseries``).
+        ``oblateness`` makes some bodies oblate (J2, J3, ...), keyed by body index
+        like ``masses`` and ``elements``, with any ``physics`` -- see ``make_nbody_solver``
+        and exotides/zonal.py. The returned ``p_init`` then ends with their
+        block (after the speed of light, if any).
 
-        There's no ``is_mpfr`` here -- this is the plain double-precision
-        convenience path. For arbitrary precision, build the pieces
-        yourself and set it on the solver directly (see
-        ``make_nbody_solver``), or use ``solve_hierarchy``, which does
-        exactly that.
+        ``forces`` adds user accelerations (``exotides.forces.Force``),
+        whose functions receive and return the bodies in the order of
+        ``masses``. The states, ``p_init`` and ``nodes`` returned follow it
+        too.
 
-        Raises ``ValueError`` for a single-body template: a lone static
-        body has no dynamics (every Taylor coefficient past order 0 is
-        exactly zero), which ``TidesSolver``'s adaptive step-size heuristic
-        can't handle -- there's nothing to integrate, so this refuses
-        rather than trying and failing with a cryptic error. Use
-        ``solve_hierarchy`` for a uniform call that works for every
-        template regardless of body count.
+        ``use_numba`` picks whether the series are computed in compiled code
+        (``None`` auto-detects; ``"scalar"`` or ``"vectorized"`` picks one of
+        its two versions; see ``make_nbody_solver``).
+
+        A single-body template is integrated like any other: the lone body
+        stays at rest, an equilibrium that ``TidesSolver`` follows exactly.
 
         Returns
         -------
@@ -633,21 +831,14 @@ class HierarchicalSystemTemplates:
             ``states`` has shape ``(len(t_hist), 6*N)`` and can be unpacked
             with ``exotides.nbody.unpack_state``.
         """
-        if cls.get(key).n_bodies == 1:
-            raise ValueError(
-                f"{key}: a single-body template has no dynamics to integrate -- "
-                "use solve_hierarchy instead, which holds it fixed rather than integrating"
-            )
-
-        v_init, p_init, nodes, solver = cls._build_nbody_run(
-            key, masses, elements=elements, G=G, names=names, physics=physics,
-            use_numba=use_numba, speed_of_light=speed_of_light, tolrel=tolrel,
-            tolabs=tolabs, maxord=maxord, minord=minord, nordinc=nordinc,
-            defect_error_control=defect_error_control,
-            stepsize_controller=stepsize_controller,
+        return cls._run_template(
+            key, masses, elements=elements, G=G, names=names, tini=tini, tend=tend, dt=dt, times=times,
+            precision=precision, is_mpfr=None, physics=physics, use_numba=use_numba,
+            speed_of_light=speed_of_light, oblateness=oblateness, forces=forces,
+            tolrel=tolrel, tolabs=tolabs, maxord=maxord, minord=minord, nordinc=nordinc,
+            defect_error_control=defect_error_control, stepsize_controller=stepsize_controller,
+            order_rule=order_rule, coordinates=coordinates,
         )
-        t_hist, states = solver.solve(v_init, p_init, tini=tini, tend=tend, dt=dt)
-        return t_hist, states, p_init, nodes
 
     @classmethod
     def solve_hierarchy(
@@ -665,32 +856,33 @@ class HierarchicalSystemTemplates:
         physics="newtonian",
         use_numba=None,
         speed_of_light=None,
-        tolrel=1e-12,
-        tolabs=1e-12,
-        maxord=32,
+        oblateness=None,
+        forces=None,
+        tolrel=None,
+        tolabs=None,
+        maxord=None,
         minord=8,
         nordinc=5,
         defect_error_control=False,
         stepsize_controller="original",
+        order_rule="jorba-zou",
+        coordinates="barycentric",
+        precision=None,
+        times=None,
     ):
         """
         Like ``solve_nbody`` (built from the same ``_build_nbody_run``, in
         turn built from ``initial_conditions``/``make_nbody_solver``), but
-        works uniformly for *every* template regardless of body count, and
-        accepts ``is_mpfr``.
-
-        A single-body template is never handed to ``TidesSolver.solve`` --
-        see ``solve_nbody`` for why that fails -- instead the body is just
-        held fixed at its initial state across ``[tini, tend]``, since
-        there's nothing to integrate (the ``solver`` ``_build_nbody_run``
-        still builds in that case is simply discarded unused).
+        also accepts ``is_mpfr``, the older switch: ``is_mpfr=True`` converts
+        initial conditions computed in float64, while ``precision="mpfr"``
+        computes them in ``mpfr``. Every other argument, ``precision``
+        included, is documented in ``solve_nbody``.
 
         ``is_mpfr`` is passed straight to the ``TidesSolver`` built here
         (set as its ``is_mpfr`` attribute before ``.solve()`` is called --
         see ``make_nbody_solver``, which has none of its own): ``None``
         (default) auto-detects, ``True``/``False`` force arbitrary/double
-        precision. Not meaningful (ignored) for a single-body template,
-        since there's no integration to run at any precision.
+        precision.
 
         Returns
         -------
@@ -698,21 +890,14 @@ class HierarchicalSystemTemplates:
             ``states`` has shape ``(len(t_hist), 6*N)`` and can be unpacked
             with ``exotides.nbody.unpack_state``.
         """
-        v_init, p_init, nodes, solver = cls._build_nbody_run(
-            key, masses, elements=elements, G=G, names=names, physics=physics,
-            use_numba=use_numba, speed_of_light=speed_of_light, tolrel=tolrel,
-            tolabs=tolabs, maxord=maxord, minord=minord, nordinc=nordinc,
-            defect_error_control=defect_error_control,
-            stepsize_controller=stepsize_controller,
+        return cls._run_template(
+            key, masses, elements=elements, G=G, names=names, tini=tini, tend=tend, dt=dt, times=times,
+            precision=precision, is_mpfr=is_mpfr, physics=physics, use_numba=use_numba,
+            speed_of_light=speed_of_light, oblateness=oblateness, forces=forces,
+            tolrel=tolrel, tolabs=tolabs, maxord=maxord, minord=minord, nordinc=nordinc,
+            defect_error_control=defect_error_control, stepsize_controller=stepsize_controller,
+            order_rule=order_rule, coordinates=coordinates,
         )
-        if cls.get(key).n_bodies == 1:
-            t_hist = np.array([tini, tend], dtype=np.float64)
-            states = np.array([v_init, v_init], dtype=np.float64)
-            return t_hist, states, p_init, nodes
-
-        solver.is_mpfr = is_mpfr
-        t_hist, states = solver.solve(v_init, p_init, tini=tini, tend=tend, dt=dt)
-        return t_hist, states, p_init, nodes
 
     @classmethod
     def validate(cls, template):

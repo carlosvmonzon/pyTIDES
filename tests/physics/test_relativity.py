@@ -1,13 +1,12 @@
 """
-tests/test_relativity.py
+tests/physics/test_relativity.py
 
 Verification for the 1PN pairwise "dominant mass" relativistic correction
 (src/exotides/relativity.py, src/exotides/nbody.py's include_pn path).
 
-Three checks:
-1. Regression: nbody_mincseries (PN off) is untouched by the new code paths
-   -- a plain two-body Kepler orbit still integrates and closes.
-2. Physics: for a two-body star+test-mass-planet system with PN on, the
+Three checks (the full EIH equations, physics="eih", are verified in
+test_eih.py, and their combination with oblate bodies in test_zonal.py):
+1. Physics: for a two-body star+test-mass-planet system with PN on, the
    numerically measured apsidal (pericenter) precession rate matches the
    textbook GR result
 
@@ -15,27 +14,27 @@ Three checks:
 
    An artificially small speed of light is used so the (otherwise tiny)
    precession accumulates fast enough to measure over a short integration.
-3. The 1PN correction works through the hierarchy-template API
+2. The 1PN correction works through the hierarchy-template API
    (``physics="pn"``) for genuine 3-body hierarchy templates (star+planet+
    moon, a planet in a binary, a nested triple star), not just the bare
-   two-body setup used in check 2 -- via ``exotides.plotting.plot_pn_comparison``,
+   two-body setup used in check 1 -- via ``exotides.plotting.plot_pn_comparison``,
    which works with *any* catalog template.
-4. ``pn_pair_quality``/``warn_pn_quality`` flag pairs whose mass ratio makes
+3. ``pn_pair_quality``/``warn_pn_quality`` flag pairs whose mass ratio makes
    the "dominant mass" approximation unreliable (e.g. an equal-mass binary
    star), and stay silent for genuinely hierarchical mass ratios -- both as
    a direct unit check and through the ``physics="pn"`` template API.
 """
 
 import math
+import sys
 import warnings
+from pathlib import Path
 
-import numpy as np
 import pytest
 
-from helpers import PYTHON_DIR, build_two_body_system, precession_rate
 from exotides.core import TidesSolver
 from exotides.hierarchy import HierarchicalSystemTemplates
-from exotides.nbody import nbody_mincseries, nbody_pn_mincseries, unpack_state
+from exotides.nbody import nbody_pn_mincseries, unpack_state
 from exotides.plotting import plot_pn_comparison, pn_comparison_diagnostics
 from exotides.relativity import (
     append_pn_params,
@@ -44,17 +43,12 @@ from exotides.relativity import (
     warn_pn_quality,
 )
 
+# tests/ on sys.path for the shared helpers package, also when this file runs as a script.
+_TESTS_DIR = str(Path(__file__).resolve().parents[1])
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
 
-def test_pn_off_matches_plain_newtonian():
-    """PN off (nbody_mincseries) must still integrate a plain Kepler orbit."""
-    v_init, p_init, _ = build_two_body_system()
-    solver = TidesSolver(
-        mincseries_func=nbody_mincseries, nvar=len(v_init), npar=len(p_init),
-        tolrel=1e-13, tolabs=1e-13, maxord=24, minord=8,
-    )
-    t_hist, states = solver.solve(v_init, p_init, tini=0.0, tend=6.28, dt=0.5)
-    assert np.isfinite(states).all()
-    return t_hist, states
+from helpers import PYTHON_DIR, build_two_body_system, precession_rate  # noqa: E402
 
 
 def test_pn_precession_matches_gr_formula():
@@ -79,30 +73,22 @@ def test_pn_precession_matches_gr_formula():
     analytic_per_orbit = gr_precession_rate_per_orbit(G, M, a, e, c_light)
 
     ratio = numeric_per_orbit / analytic_per_orbit
-    assert 0.8 < ratio < 1.2, (
-        f"PN precession rate {numeric_per_orbit:.6g}/orbit is not within 20% of the "
+    # The rest is of the next post-Newtonian order, (v/c)^2 ~ 1e-3 times a factor of a few tens.
+    assert 0.95 < ratio < 1.05, (
+        f"PN precession rate {numeric_per_orbit:.6g}/orbit is not within 5% of the "
         f"analytic GR rate {analytic_per_orbit:.6g}/orbit (ratio={ratio:.4f})"
     )
     return numeric_per_orbit, analytic_per_orbit, ratio
 
 
-def test_pn_pair_quality_thresholds():
-    """Mass-ratio thresholds classifying the 1PN approximation per pair."""
-    assert pn_pair_quality(1.0, 1.0e-4) == "good"     # star-planet
+def test_pn_quality_warnings():
+    assert pn_pair_quality(1.0, 1.0e-4) == "good"      # star-planet
     assert pn_pair_quality(1.0, 0.2) == "fair"         # ratio 5
     assert pn_pair_quality(1.0, 1.0) == "poor"         # equal-mass binary
     assert pn_pair_quality(1.0, 0.0) == "good"         # zero mass never triggers a warning
-
-
-def test_warn_pn_quality_silent_for_hierarchical_masses():
-    """No warning for an extreme-mass-ratio (star/planet/moon) system."""
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         warn_pn_quality([1.0, 1.0e-4, 1.0e-6], names=["Star", "Planet", "Moon"])
-
-
-def test_warn_pn_quality_flags_comparable_masses():
-    """A comparable-mass pair raises a UserWarning naming that pair."""
     with pytest.warns(UserWarning, match="Star A-Star B"):
         warn_pn_quality([1.0, 1.0, 1.0e-4], names=["Star A", "Star B", "Planet"])
 
@@ -191,14 +177,15 @@ HIERARCHY_TEMPLATE_CASES = (
 )
 
 
-@pytest.mark.parametrize("key,masses,elements,body_idx,parent_idx", HIERARCHY_TEMPLATE_CASES)
+# Under pytest, one case of each kind: a planet around the first star, around
+# the second one, and two comparable-mass stars. The script draws them all.
+@pytest.mark.parametrize("key,masses,elements,body_idx,parent_idx", HIERARCHY_TEMPLATE_CASES[::2])
 def test_pn_through_hierarchy_template(key, masses, elements, body_idx, parent_idx, output_dir=None):
     """
     physics="pn" works through HierarchicalSystemTemplates -- i.e. for any
     catalog template (including genuine 3+ body hierarchies, not just a
     bare two-body setup), examining the ``body_idx``/``parent_idx`` pair.
-    Parametrized over ``HIERARCHY_TEMPLATE_CASES`` -- pytest runs one case
-    per tuple. ``output_dir=None`` (the pytest default) skips the
+    ``output_dir=None`` (the pytest default) skips the
     Newtonian-vs-PN comparison plot entirely (``pn_comparison_diagnostics``
     does the same integration without touching matplotlib); passing a real
     directory (as ``main()`` does for standalone script execution) also
@@ -235,9 +222,6 @@ def test_pn_through_hierarchy_template(key, masses, elements, body_idx, parent_i
 
 
 def main():
-    test_pn_off_matches_plain_newtonian()
-    print("PN off (nbody_mincseries): regression check passed")
-
     numeric, analytic, ratio = test_pn_precession_matches_gr_formula()
     print(f"PN precession/orbit: numeric={numeric:.6g}, analytic={analytic:.6g}, ratio={ratio:.4f}")
     print("1PN pairwise correction verified against the GR precession formula.")

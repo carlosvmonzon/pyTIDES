@@ -1,5 +1,5 @@
 """
-tests/test_pythagorean_three_body.py
+tests/core/test_pythagorean_three_body.py
 
 Non-hierarchical N-body verification: the "Pythagorean three-body problem"
 (Burrau 1913) -- three masses (3, 4, 5) released from rest at the vertices
@@ -20,18 +20,32 @@ below anything in the initial triangle -- checked early, before the
 encounter has had time to amplify tiny numerical differences into a
 different chaotic outcome, so the assertion stays robust across platforms
 even though the system itself is chaotic.
+
+The integration goes on to t=63, past the end of the interplay: m=3 escapes
+and leaves the other two as a binary (Szebehely & Peters 1967). The animation
+shows the escape radius, twice the virial radius (5.62), and marks where the
+escape is confirmed (``helpers.escape``): at t=61.5, when m=3 passes that
+radius. Before that it goes out to 5.45 (t=53), still bound, and comes back.
 """
 
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import matplotlib
 matplotlib.use("Agg")
 import numpy as np
 
-from helpers import PYTHON_DIR
 from exotides.core import TidesSolver, vector_norm
 from exotides.nbody import nbody_mincseries, unpack_state, pack_state, compute_energy
 from exotides.plotting import animate_orbit, plot_orbit
+
+# tests/ on sys.path for the shared helpers package, also when this file runs as a script.
+_TESTS_DIR = str(Path(__file__).resolve().parents[1])
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from helpers import PYTHON_DIR, escape_confirmed_since, escape_radius, relative_energy  # noqa: E402
 
 
 PAIRS = [(0, 1), (0, 2), (1, 2)]
@@ -90,7 +104,7 @@ def test_pythagorean_three_body(output_dir=None):
         is_mpfr=False
     )
 
-    t_hist, states = solver.solve(v_init, p_init, tini=0.0, tend=50.0, dt=0.005)
+    t_hist, states = solver.solve(v_init, p_init, tini=0.0, tend=63.0, dt=0.005)
     positions, _ = unpack_state(states)
 
     energy = compute_energy(states, masses, G)
@@ -110,12 +124,20 @@ def test_pythagorean_three_body(output_dir=None):
         f"a Pythagorean-problem sanity check"
     )
 
+    distance = vector_norm(positions[:, 0], axis=1)
+    radius = escape_radius(masses, energy[0], G)
+    confirmed = escape_confirmed_since(states, masses, 0, radius, G)
+    assert confirmed is not None, "expected m=3 to escape"
+    assert np.max(distance[:confirmed]) <= radius, "expected m=3 to pass the escape radius only once"
+    assert np.max(relative_energy(states[confirmed:, 6:], masses[1:], 0, G)) < 0, "expected m=4 and m=5 to stay bound"
+
     print("Pythagorean three-body setup (non-hierarchical):")
     print(f"  bodies: {[node.name for node in nodes]}")
     print(f"  initial separations: {initial_separations}")
     print(f"  time span: {float(t_hist[0]):.1f} -> {float(t_hist[-1]):.1f}")
     print(f"  energy drift: {energy_drift:.3e}")
     print(f"  min pairwise separation reached: {min_separation:.6f}")
+    print(f"  escape of m=3 confirmed at t={t_hist[confirmed]:.2f} (escape radius {radius:.3f})")
 
     if output_dir is not None:
         output_path = plot_orbit(
@@ -125,6 +147,8 @@ def test_pythagorean_three_body(output_dir=None):
         animation_path = animate_orbit(
             "pythagorean", "Pythagorean three-body problem (non-hierarchical)",
             states, nodes, output_dir=output_dir,
+            frame_count=252, hold_frames=60, escape_radius=radius, legend_loc="lower right",
+            marks=[(confirmed, 0, f"escape of m=3 confirmed, t = {t_hist[confirmed]:.1f}")],
         )
         print(f"  plot saved to: {output_path}")
         print(f"  animation saved to: {animation_path}")

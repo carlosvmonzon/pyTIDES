@@ -1,5 +1,5 @@
 """
-tests/test_hierarchy.py
+tests/hierarchy/test_hierarchy.py
 
 Verification for every semantic template in the hierarchy catalog
 (src/exotides/hierarchy.py's ``HierarchicalSystemTemplates``).
@@ -27,18 +27,12 @@ masses/elements used here are Python floats).
 """
 
 import sys
+import warnings
+from pathlib import Path
 
-from helpers import (
-    PYTHON_DIR,
-    assert_close,
-    configure_precision,
-    parse_precision_mode,
-    reference_template_indices,
-    select_smaller_body,
-    solve_and_plot_hierarchy,
-    state_index_by_name,
-)
-from helpers import solver_settings as precision_solver_settings
+import numpy as np
+import pytest
+
 from exotides.hierarchy import (
     MAX_MOONS,
     MAX_PLANETS,
@@ -46,6 +40,22 @@ from exotides.hierarchy import (
     HierarchicalSystemTemplates,
 )
 from exotides.plotting import plot_orbital_elements
+
+# tests/ on sys.path for the shared helpers package, also when this file runs as a script.
+_TESTS_DIR = str(Path(__file__).resolve().parents[1])
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from helpers import (  # noqa: E402
+    PYTHON_DIR,
+    assert_close,
+    configure_precision,
+    parse_precision_mode,
+    reference_template_indices,
+    select_smaller_body,
+    solve_and_plot_hierarchy,
+)
+from helpers import solver_settings as precision_solver_settings  # noqa: E402
 
 
 def print_solution(key, t_hist, positions, velocities, nodes):
@@ -376,22 +386,22 @@ def plot_examples(output_dir, animate=False, mode="std"):
     for key, masses, elements, tend, dt in EXAMPLES:
         template = HierarchicalSystemTemplates.get(key)
 
-        if template.n_bodies == 1:
-            # A single static body has no dynamics and nothing worth
-            # plotting -- see solve_hierarchy/solve_nbody's docstrings.
-            print(f"{key}: single-body template, nothing to solve or plot")
-            continue
-
         settings = precision_solver_settings(
             mode, std_tol=1e-12, mpfr_tol="1e-20", std_maxord=24, mpfr_maxord=32,
         )
         settings["minord"] = 6 if mode == "std" else 8
         settings.update(SOLVER_OVERRIDES.get(key, {}))
 
-        t_hist, states, p_init, nodes, paths = solve_and_plot_hierarchy(
-            key, key, masses, elements, tend, dt, template.title, output_dir,
-            animate=animate, solver_settings=settings, is_mpfr=False,
-        )
+        with warnings.catch_warnings():
+            if template.n_bodies == 1:
+                # A lone body is an equilibrium: TidesSolver's warning about
+                # it is expected here (and checked in
+                # test_single_body_template_stays_at_rest).
+                warnings.simplefilter("ignore", RuntimeWarning)
+            t_hist, states, p_init, nodes, paths = solve_and_plot_hierarchy(
+                key, key, masses, elements, tend, dt, template.title, output_dir,
+                animate=animate, solver_settings=settings, is_mpfr=False,
+            )
         for idx, path in enumerate(paths):
             label = "3D plot" if idx == 0 else "3D animation"
             print(f"{key}: {label} saved to {path}")
@@ -409,22 +419,15 @@ def plot_examples(output_dir, animate=False, mode="std"):
             # The smaller body's orbit: a lone moon if present (it's always
             # the lightest, unique body); otherwise the outermost of the
             # tied-lightest planets/stars -- see select_smaller_body's
-            # docstring (helpers/hierarchy_reference.py). select_smaller_body
-            # works in *template* body-index space (matching masses/
-            # elements/template.parents), which is NOT always the same as
-            # the state-vector/``nodes`` order -- see state_index_by_name's
-            # docstring for why (e.g. binary_two_s_planets).
+            # docstring (helpers/hierarchy_reference.py). The state
+            # holds the bodies in the template's order, so the indices serve
+            # for both.
             target_idx = select_smaller_body(template, masses, elements)
-            ref_template_indices = reference_template_indices(template, elements, target_idx)
-            target_state_idx = state_index_by_name(nodes, template.default_names[target_idx])
-            reference_state_indices = [
-                state_index_by_name(nodes, template.default_names[idx])
-                for idx in ref_template_indices
-            ]
+            reference_indices = reference_template_indices(template, elements, target_idx)
 
             title = f"{template.default_names[target_idx]} orbital elements ({template.title})"
             elements_path = plot_orbital_elements(
-                key, title, t_hist, states, p_init, target_state_idx, reference_state_indices, output_dir,
+                key, title, t_hist, states, p_init, target_idx, reference_indices, output_dir,
             )
             print(f"{key}: orbital elements plot saved to {elements_path}")
             output_paths.append(elements_path)
@@ -478,8 +481,33 @@ def test_catalog_structure():
         assert len(v_init) == 6 * template.n_bodies
         assert len(p_init) == 1 + template.n_bodies
         assert len(nodes) == template.n_bodies
-        assert nodes[0].name == template.default_names[0]
+        assert [node.name for node in nodes] == list(template.default_names)
         assert_close(p_init[1:], masses, 1e-15, f"{template.key} masses")
+
+
+def test_state_follows_the_template():
+    """Same bodies as in the tree's own order, listed as in the template (they differ in four templates)."""
+    reordered = set()
+    for key in HierarchicalSystemTemplates.keys():
+        template = HierarchicalSystemTemplates.get(key)
+        # All different, to tell the bodies apart.
+        masses = [{"star": 1.0, "planet": 1e-4, "moon": 1e-7}[kind] * (1.0 + 0.1 * idx)
+                  for idx, kind in enumerate(template.body_types)]
+        names = [f"body {idx}" for idx in range(template.n_bodies)]
+        elements = HierarchicalSystemTemplates.default_elements(key, masses=masses)
+        state, p, nodes = HierarchicalSystemTemplates.initial_conditions(key, masses, elements, names=names)
+        assert [node.name for node in nodes] == names and list(p[1:]) == masses
+
+        system = HierarchicalSystemTemplates.build(key, masses, elements, names=names)
+        system.order = "preorder"
+        tree_state, tree_p, tree_nodes = system.generate()
+        position = [[node.name for node in tree_nodes].index(name) for name in names]
+        assert np.array_equal(state.reshape(-1, 6), tree_state.reshape(-1, 6)[position])
+        assert np.array_equal(p[1:], tree_p[1:][position])
+        if position != sorted(position):
+            reordered.add(key)
+    assert reordered == {"star_two_planets_inner_moon", "binary_two_s_planets", "binary_two_s_planets_one_moon",
+                         "triple_star_two_s_planets"}
 
 
 def test_catalog_examples(output_dir=None):
@@ -492,13 +520,28 @@ def test_catalog_examples(output_dir=None):
     plot_examples(output_dir, animate=output_dir is not None)
 
 
+def test_single_body_template_stays_at_rest():
+    """
+    A single-body template is integrated like any other: the lone star is an
+    equilibrium, kept exactly on the whole output grid by both solve_nbody
+    and solve_hierarchy, with TidesSolver's warning about it.
+    """
+    for solve in (HierarchicalSystemTemplates.solve_nbody, HierarchicalSystemTemplates.solve_hierarchy):
+        with pytest.warns(RuntimeWarning, match="equilibrium"):
+            t_hist, states, _, _ = solve("single_star", [1.0], elements={0: None}, tend=2.0, dt=0.5)
+        assert len(t_hist) == 5 and float(t_hist[-1]) == 2.0
+        assert np.all(np.asarray(states, dtype=float) == np.asarray(states[0], dtype=float))
+
+
 def main():
-    mode = parse_precision_mode(sys.argv, "tests/test_hierarchy.py")
+    mode = parse_precision_mode(sys.argv, "tests/hierarchy/test_hierarchy.py")
     if not configure_precision(mode):
         return
 
     test_catalog_structure()
     test_catalog_examples(PYTHON_DIR)
+    test_single_body_template_stays_at_rest()
+    print("single_star: the lone body stays at rest (solve_nbody and solve_hierarchy): OK")
 
 
 if __name__ == "__main__":

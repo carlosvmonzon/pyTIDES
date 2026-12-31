@@ -1,5 +1,5 @@
 """
-tests/test_lorenz.py
+tests/core/test_lorenz.py
 
 Regression test for the Lorenz attractor (``helpers.lorenz_mincseries``,
 nvar=3, classic sigma=10/rho=28/beta=8/3 parameters).
@@ -14,9 +14,18 @@ to within 1e-10. Runs in both ``std`` (float64) and ``mpfr`` (arbitrary
 precision) modes -- see ``parse_precision_mode``.
 """
 
-import sys
 
-from helpers import (
+import sys
+from pathlib import Path
+
+from exotides.core import TidesSolver
+
+# tests/ on sys.path for the shared helpers package, also when this file runs as a script.
+_TESTS_DIR = str(Path(__file__).resolve().parents[1])
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from helpers import (  # noqa: E402
     assert_close,
     configure_precision,
     lorenz_mincseries,
@@ -25,7 +34,6 @@ from helpers import (
     to_precision,
     vector_to_precision,
 )
-from exotides.core import TidesSolver
 
 
 def make_values(mode):
@@ -65,7 +73,7 @@ def test_lorenz_periodic_orbit(mode="std"):
 
 
 def main():
-    mode = parse_precision_mode(sys.argv, "tests/test_lorenz.py")
+    mode = parse_precision_mode(sys.argv, "tests/core/test_lorenz.py")
     test_lorenz_periodic_orbit(mode)
 
 

@@ -253,6 +253,11 @@ class HierarchicalSystem:
     ----------
     G : float or gmpy2.mpfr
         Gravitational constant.
+    order : {"preorder", "added"}
+        Order of the bodies in what ``generate`` returns: every body followed
+        by those that orbit it (default), or the order of the ``add_body``
+        calls. ``HierarchicalSystemTemplates`` uses the second, so that its
+        states follow the template.
     """
 
     # ------------------------------------------------------------------
@@ -274,7 +279,13 @@ class HierarchicalSystem:
     # Construction
     # ------------------------------------------------------------------
 
-    def __init__(self, G=1.0):
+    #: Orders of the bodies in what ``generate`` returns.
+    ORDERS = ("preorder", "added")
+
+    def __init__(self, G=1.0, order="preorder"):
+        if order not in self.ORDERS:
+            raise ValueError(f"order must be one of {self.ORDERS}, got {order!r}")
+        self.order   = order
         self.G       = G if (HAS_GMPY2 and isinstance(G, gmpy2.mpfr)) else float(G)
         self.nodes   = {}
         self.root    = None
@@ -443,11 +454,11 @@ class HierarchicalSystem:
         Returns
         -------
         v_init : ndarray, shape (6*N,)
-            Flat state vector in pre-order traversal order.
+            Flat state vector, with the bodies in the system's ``order``.
         p_init : ndarray, shape (1+N,)
             Parameters: ``[G, mass0, mass1, ...]``.
         ordered_nodes : list of Node
-            Nodes in the same pre-order as v_init.
+            Nodes in the same order as v_init.
 
         Raises
         ------
@@ -459,8 +470,8 @@ class HierarchicalSystem:
 
         self._place(self._build_subsystems(), self._zero_vector(), self._zero_vector())
 
-        # Pre-order traversal: this order determines how positions,
-        # velocities and masses are packed into the output vectors.
+        # This order determines how positions, velocities and masses are
+        # packed into the output vectors.
         ordered_nodes = []
 
         def traverse(node):
@@ -468,7 +479,10 @@ class HierarchicalSystem:
             for child in node.children:
                 traverse(child)
 
-        traverse(self.root)
+        if self.order == "added":
+            ordered_nodes = list(self.nodes.values())
+        else:
+            traverse(self.root)
 
         N     = len(ordered_nodes)
         dtype = object if self._is_mpfr() else np.float64

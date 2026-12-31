@@ -1,5 +1,5 @@
 """
-tests/test_kepler.py
+tests/core/test_kepler.py
 
 Regression test for the classic planar Kepler two-body problem
 (``helpers.kepler_mincseries``, nvar=4: x, y, vx, vy).
@@ -12,9 +12,18 @@ period, so any integrator error shows up directly as drift. Runs in both
 ``parse_precision_mode``.
 """
 
-import sys
 
-from helpers import (
+import sys
+from pathlib import Path
+
+from exotides.core import TidesSolver
+
+# tests/ on sys.path for the shared helpers package, also when this file runs as a script.
+_TESTS_DIR = str(Path(__file__).resolve().parents[1])
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from helpers import (  # noqa: E402
     assert_close,
     configure_precision,
     kepler_mincseries,
@@ -23,7 +32,6 @@ from helpers import (
     to_precision,
     vector_to_precision,
 )
-from exotides.core import TidesSolver
 
 
 def make_values(mode):
@@ -63,7 +71,7 @@ def test_kepler_period_closure(mode="std"):
 
 
 def main():
-    mode = parse_precision_mode(sys.argv, "tests/test_kepler.py")
+    mode = parse_precision_mode(sys.argv, "tests/core/test_kepler.py")
     test_kepler_period_closure(mode)
 
 

@@ -1,5 +1,5 @@
 """
-tests/test_fast_nbody.py
+tests/core/test_fast_nbody.py
 
 Verification for the optional Numba-accelerated Newtonian core
 (src/exotides/_fast_nbody.py, dispatched from exotides.nbody.nbody_mincseries).
@@ -8,42 +8,35 @@ If Numba isn't installed, this is a no-op (HAS_NUMBA is False and
 nbody_mincseries already falls back to the pure-Python core transparently
 -- nothing to verify here in that case).
 
-Three checks:
-1. Correctness: the Numba path and the pure-Python core produce identical
-   trajectories for the same hierarchical system.
-2. Execution-time study: sequential (pure-Python) vs. Numba wall-clock time
-   across a range of body counts N. The per-order force loop in
-   src/exotides/nbody.py is O(N^2) (every pair, every Taylor order), so the
-   speedup factor isn't guaranteed to be constant with N -- this measures
-   it directly at several sizes rather than assuming one number from a
-   single small system generalizes.
-3. A sanity assertion that the Numba path stays faster than pure Python at
-   every size tested (not just reported).
+Checks:
+1. Every Taylor coefficient is the same, bit by bit, as in the pure-Python
+   core, for random states of 1 to 10 bodies, close pairs included.
+2. The choice of the Numba core, automatic or by hand (``use_numba="scalar"``/``"vectorized"``).
+
+Run as a script, it also times the pure-Python and the Numba cores for
+several body counts N (``run_scaling_study``). The per-order force loop is
+O(N^2), so the speedup changes with N. It is a measurement and not a test,
+since a loaded machine would make it fail.
 """
 
+import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from helpers import build_system
 from exotides.core import TidesSolver
+from exotides.hierarchy import HierarchicalSystemTemplates
 from exotides.nbody import nbody_mincseries, _nbody_mincseries_core
 from exotides import _fast_nbody
 
+# tests/ on sys.path for the shared helpers package, also when this file runs as a script.
+_TESTS_DIR = str(Path(__file__).resolve().parents[1])
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
 
-def build_triple_system():
-    return build_system([
-        {"name": "Star", "mass": 1.0},
-        {
-            "name": "Planet", "mass": 1.0e-3, "parent_name": "Star",
-            "elements": {"a": 1.0, "e": 0.4, "i": 0.1, "lan": 0.2, "aop": 0.3, "ta": 0.0},
-        },
-        {
-            "name": "Moon", "mass": 1.0e-5, "parent_name": "Planet",
-            "elements": {"a": 0.01, "e": 0.1, "i": 0.05, "lan": 0.0, "aop": 0.0, "ta": 0.0},
-        },
-    ])
+from helpers import build_system  # noqa: E402
 
 
 def build_ring_system(n_planets, G=1.0):
@@ -75,20 +68,54 @@ def _pure_python_mincseries(t, v, p, XVAR, ORDER, MO):
     return _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO)
 
 
-def test_numba_matches_pure_python():
-    v_init, p_init, _ = build_triple_system()
-    solver_settings = dict(tolrel=1e-13, tolabs=1e-13, maxord=24, minord=8)
+@pytest.mark.parametrize("n_bodies", [1, 2, 3, 5, 10])
+def test_coefficients_are_bit_identical(n_bodies):
+    if not _fast_nbody.HAS_NUMBA:
+        pytest.skip("numba is not installed")
+    rng = np.random.default_rng(n_bodies)
+    order, max_order = 20, 24
+    for separation in (None, 1e-5) if n_bodies > 1 else (None,):
+        v = rng.normal(size=6 * n_bodies)
+        if separation is not None:
+            v[6:9] = v[:3] + separation * rng.normal(size=3)
+        p = np.concatenate(([39.5], 10.0 ** rng.uniform(-6, 1, n_bodies)))
+        pure = np.zeros((max_order + 1, 6 * n_bodies + 1))
+        _pure_python_mincseries(0.3, v, p, pure, order, max_order)
+        for core in (None, "scalar", "vectorized"):
+            fast = np.zeros_like(pure)
+            nbody_mincseries(0.3, v, p, fast, order, max_order, use_numba=core)
+            assert np.array_equal(fast[:order + 1], pure[:order + 1]), f"use_numba={core!r}"
 
-    solver_fast = TidesSolver(mincseries_func=nbody_mincseries, nvar=len(v_init), npar=len(p_init), **solver_settings)
-    solver_pure = TidesSolver(mincseries_func=_pure_python_mincseries, nvar=len(v_init), npar=len(p_init), **solver_settings)
 
-    t_fast, states_fast = solver_fast.solve(v_init, p_init, tini=0.0, tend=5.0, dt=0.1)
-    t_pure, states_pure = solver_pure.solve(v_init, p_init, tini=0.0, tend=5.0, dt=0.1)
+def test_choice_of_core(monkeypatch):
+    if not _fast_nbody.HAS_NUMBA:
+        pytest.skip("numba is not installed")
+    used = []
+    for name in ("_fast_newtonian_core", "_fast_newtonian_core_scalar",
+                 "_fast_linear_core", "_fast_linear_core_vectorized"):
+        def recorder(*args, name=name, core=getattr(_fast_nbody, name)):
+            used.append(name)
+            return core(*args)
+        monkeypatch.setattr(_fast_nbody, name, recorder)
 
-    assert np.allclose(t_fast, t_pure)
-    max_diff = float(np.max(np.abs(states_fast - states_pure)))
-    assert max_diff < 1e-10, f"Numba and pure-Python paths diverged: max abs diff = {max_diff:.3e}"
-    return max_diff
+    run = {"tend": 0.2, "dt": 0.1}
+    solve = HierarchicalSystemTemplates.solve_nbody
+    masses = [1.0, 1e-3, 1e-3]
+    cores = {"barycentric": ("_fast_newtonian_core_scalar", "_fast_newtonian_core"),
+             "jacobi": ("_fast_linear_core", "_fast_linear_core_vectorized")}
+    for coordinates, (scalar, vectorized) in cores.items():
+        states = []
+        for use_numba, expected in ((None, scalar), (True, scalar), ("scalar", scalar), ("vectorized", vectorized)):
+            used.clear()
+            states.append(solve("star_two_planets", masses, use_numba=use_numba, coordinates=coordinates, **run)[1])
+            assert set(used) == {expected}
+            assert np.array_equal(states[0], states[-1])
+
+    for bad in ({"use_numba": "vectorised"}, {"use_numba": "vectorised", "coordinates": "jacobi"},
+                {"use_numba": "vectorised", "physics": "eih", "speed_of_light": 1e4},
+                {"use_numba": "scalar", "precision": "dd"}):
+        with pytest.raises(ValueError, match="use_numba"):
+            solve("star_two_planets", masses, **bad, **run)
 
 
 # Total body counts to probe in the scaling study (a central star plus 1..15
@@ -133,39 +160,19 @@ def run_scaling_study():
     return rows
 
 
-def test_numba_speedup_scaling():
-    """Pytest-discoverable entry point for the execution-time study. Skips
-    (rather than silently passing) if numba isn't installed -- there is
-    nothing to benchmark in that case, see the module docstring."""
-    if not _fast_nbody.HAS_NUMBA:
-        pytest.skip("numba is not installed -- nothing to benchmark")
-
-    rows = run_scaling_study()
-    min_speedup = min(row[4] for row in rows)
-    assert min_speedup > 1.0, (
-        f"Numba was not faster than pure Python at every body count tested "
-        f"(worst case: {min_speedup:.2f}x)"
-    )
-    return rows
-
-
 def main():
     if not _fast_nbody.HAS_NUMBA:
         print("Numba is not installed -- nbody_mincseries falls back to the pure-Python "
               "core transparently. Nothing to verify.")
         return
 
-    max_diff = test_numba_matches_pure_python()
-    print(f"Numba vs pure-Python max state diff: {max_diff:.3e} (correctness OK)\n")
+    for n_bodies in (1, 2, 3, 5, 10):
+        test_coefficients_are_bit_identical(n_bodies)
+    print("Numba and pure-Python coefficients are the same bit by bit: OK\n")
 
-    rows = test_numba_speedup_scaling()
     print(f"{'N bodies':>9}  {'pairs':>6}  {'pure[s]':>9}  {'numba[s]':>9}  {'speedup':>8}")
-    for n_bodies, pair_count, pure_time, fast_time, speedup in rows:
+    for n_bodies, pair_count, pure_time, fast_time, speedup in run_scaling_study():
         print(f"{n_bodies:>9}  {pair_count:>6}  {pure_time:>9.3f}  {fast_time:>9.3f}  {speedup:>7.2f}x")
-
-    min_speedup = min(row[4] for row in rows)
-    print(f"\nOK: Numba is faster than pure Python at every body count tested "
-          f"(N={BODY_COUNTS[0]}..{BODY_COUNTS[-1]}, worst-case speedup {min_speedup:.2f}x).")
 
 
 if __name__ == "__main__":

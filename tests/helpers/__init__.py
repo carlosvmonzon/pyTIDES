@@ -8,11 +8,17 @@ Import from here (``from helpers import ...``) rather than reaching into
 individual submodules directly.
 
 - precision            - std/mpfr parametrization helpers + PYTHON_DIR.
-- systems              - generic HierarchicalSystem builder.
-- orbital_analysis     - eccentricity-vector-angle / precession-rate helpers.
+- reference_problems   - hand-written Kepler and Lorenz series generators
+                         (the C TIDES examples), used as references.
+- systems              - generic HierarchicalSystem builder, Kepler and
+                         triple states from elements, samples of an orbit.
+- orbital_analysis     - eccentricity vector and its angle, node and argument of pericentre,
+                         and their precession rates.
 - hierarchy_reference  - "smaller body" + Jacobi reference-frame selection
                          for src/exotides/hierarchy.py templates.
 - catalog_runner       - solve-one-config-and-plot loop body.
+- escape               - three bodies: escape radius (twice the virial radius)
+                         and when the escape of a body is confirmed.
 - event_helpers        - shared assertions for terminal-collision-event
                          tests (test_events.py).
 """
@@ -26,21 +32,28 @@ from .precision import (
     to_precision,
     vector_to_precision,
     solver_settings,
-    kepler_mincseries,
-    lorenz_mincseries,
 )
 
-from .systems import build_system, build_two_body_system
+from .reference_problems import kepler_mincseries, lorenz_mincseries
 
-from .orbital_analysis import eccentricity_vector_angles, precession_rate
+from .systems import build_system, build_two_body_system, kepler_state, orbit_samples, triple_state
+
+from .orbital_analysis import (
+    eccentricity_vector_angles,
+    inner_eccentricity,
+    node_and_aop,
+    node_and_aop_rates,
+    precession_rate,
+)
 
 from .hierarchy_reference import (
     select_smaller_body,
     reference_template_indices,
-    state_index_by_name,
 )
 
 from .catalog_runner import solve_and_plot_hierarchy
+
+from .escape import escape_confirmed_since, escape_radius, relative_energy
 
 from .event_helpers import assert_single_terminal_collision, print_collision
 
@@ -57,12 +70,20 @@ __all__ = [
     "lorenz_mincseries",
     "build_system",
     "build_two_body_system",
+    "kepler_state",
+    "orbit_samples",
+    "triple_state",
     "eccentricity_vector_angles",
+    "inner_eccentricity",
+    "node_and_aop",
+    "node_and_aop_rates",
     "precession_rate",
     "select_smaller_body",
     "reference_template_indices",
-    "state_index_by_name",
     "solve_and_plot_hierarchy",
+    "escape_confirmed_since",
+    "escape_radius",
+    "relative_energy",
     "assert_single_terminal_collision",
     "print_collision",
 ]

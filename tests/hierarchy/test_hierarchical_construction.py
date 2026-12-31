@@ -1,5 +1,5 @@
 """
-tests/test_hierarchical_construction.py
+tests/hierarchy/test_hierarchical_construction.py
 
 Regression test for HierarchicalSystem's construction of Cartesian initial
 conditions from nested Keplerian elements.
@@ -21,7 +21,6 @@ catalog template comes out barycentric.
 """
 
 import numpy as np
-import pytest
 
 from exotides.hierarchy import HierarchicalSystemTemplates
 from exotides.orbital import HierarchicalSystem, cartesian_to_keplerian
@@ -97,16 +96,16 @@ def test_massive_moon_orbit_describes_planet_moon_barycenter():
     _assert_shape(_orbit_elements(nodes, {"Star"}, {"Planet", "Moon"}), planet)
 
 
-@pytest.mark.parametrize("key", HierarchicalSystemTemplates.keys())
-def test_every_template_is_barycentric(key):
-    template = HierarchicalSystemTemplates.get(key)
-    masses = [1.0 if body_type == "star" else 1e-4 for body_type in template.body_types]
-    elements = HierarchicalSystemTemplates.default_elements(key, masses)
-    v_init, p_init, _ = HierarchicalSystemTemplates.initial_conditions(key, masses, elements)
+def test_every_template_is_barycentric():
+    for key in HierarchicalSystemTemplates.keys():
+        template = HierarchicalSystemTemplates.get(key)
+        masses = [1.0 if body_type == "star" else 1e-4 for body_type in template.body_types]
+        elements = HierarchicalSystemTemplates.default_elements(key, masses)
+        v_init, p_init, _ = HierarchicalSystemTemplates.initial_conditions(key, masses, elements)
 
-    state = np.asarray(v_init, dtype=float).reshape(-1, 6)
-    m = np.asarray(p_init[1:], dtype=float)[:, None]
-    scale_r = np.max(np.linalg.norm(state[:, :3], axis=1)) or 1.0
-    scale_v = np.max(np.linalg.norm(state[:, 3:], axis=1)) or 1.0
-    assert np.linalg.norm((m * state[:, :3]).sum(axis=0)) < 1e-13 * scale_r * m.sum()
-    assert np.linalg.norm((m * state[:, 3:]).sum(axis=0)) < 1e-13 * scale_v * m.sum()
+        state = np.asarray(v_init, dtype=float).reshape(-1, 6)
+        m = np.asarray(p_init[1:], dtype=float)[:, None]
+        scale_r = np.max(np.linalg.norm(state[:, :3], axis=1)) or 1.0
+        scale_v = np.max(np.linalg.norm(state[:, 3:], axis=1)) or 1.0
+        assert np.linalg.norm((m * state[:, :3]).sum(axis=0)) < 1e-13 * scale_r * m.sum(), key
+        assert np.linalg.norm((m * state[:, 3:]).sum(axis=0)) < 1e-13 * scale_v * m.sum(), key

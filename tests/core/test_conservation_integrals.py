@@ -1,5 +1,5 @@
 """
-tests/test_conservation_integrals.py
+tests/core/test_conservation_integrals.py
 
 Conservation of the classical integrals (energy, angular momentum, linear
 momentum, barycentre motion) in a hierarchical system with more than three

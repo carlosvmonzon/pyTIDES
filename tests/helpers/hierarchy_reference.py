@@ -79,17 +79,3 @@ def reference_template_indices(template, elements, target_idx):
         curr_idx = grandparent_idx
 
     return indices
-
-
-def state_index_by_name(nodes, name):
-    """
-    Map a body's semantic name to its index in the state-vector/``nodes``
-    order. Needed because that order is a preorder tree traversal
-    (HierarchicalSystem.generate()), which is *not* always the same as a
-    template's own body-index numbering (topological: parent index < child
-    index, but not necessarily a preorder) -- e.g. in binary_two_s_planets,
-    Star B's child Planet B is visited before Star A's other child
-    Planet A, so naively reusing template indices to index into
-    positions/nodes would silently grab the wrong body's trajectory.
-    """
-    return [node.name for node in nodes].index(name)

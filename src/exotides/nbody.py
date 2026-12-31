@@ -13,8 +13,8 @@ Contents
 - unpack_state         - split 1-D state vector → (positions, velocities).
 - compute_energy       - total mechanical energy (T + V) for N-body systems.
 
-(``nbody_j2_mincseries`` is a work in progress and deliberately raises
-``NotImplementedError`` -- see exotides/j2.py.)
+Oblate bodies (J2, J3, ...) are handled by exotides/zonal.py, which builds its own
+generator with exotides.generic.make_mincseries.
 
 ``pack_state`` builds plain float64 unless it is given gmpy2.mpfr values, in
 which case it keeps them. The integration precision itself is chosen by
@@ -44,9 +44,8 @@ with pyTIDES. If not, see <https://www.gnu.org/licenses/>.
 """
 
 import numpy as np
-from .core import mul_mc, pow_mc_c, HAS_GMPY2, gmpy2, vector_norm
+from .core import mul_mc, pow_mc_c, HAS_GMPY2, gmpy2, keep_mpfr, state_context, vector_norm
 from .relativity import has_pn_params, pn_speed_of_light
-from .j2 import has_j2_params, read_j2_params
 from . import _fast_nbody
 
 # Tracks which (N, is_mpfr, use_numba) combinations _report_nbody_setup has
@@ -68,19 +67,17 @@ def _report_nbody_setup(n_bodies, is_mpfr, use_numba):
 
 # Per-pair auxiliary Taylor series slots: dx,dy,dz,r2,r3inv (Newtonian,
 # always used) plus dvx,dvy,dvz,rinv,rv_dot,D,E,C (1PN-only, see
-# _nbody_mincseries_core's PN block and exotides/relativity.py) plus
-# r2inv,r5inv,zz,zzr2,bracket_x,bracket_z,gx,gy,gz (J2-only, one specific
-# pair, see exotides/j2.py). Always reserved regardless of include_pn/
-# include_j2 so the shared static buffer never needs resizing when
-# switching between Newtonian/PN/J2 calls in the same process.
-_PAIR_SLOTS = 22
+# _nbody_mincseries_core's PN block and exotides/relativity.py). Always
+# reserved regardless of include_pn so the shared static buffer never needs
+# resizing when switching between Newtonian/PN calls in the same process.
+_PAIR_SLOTS = 13
 
 
 # ---------------------------------------------------------------------------
 # TIDES N-body series generator
 # ---------------------------------------------------------------------------
 
-def _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO, include_pn=False, include_j2=False):
+def _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO, include_pn=False):
     """
     TIDES-compatible Taylor-series generator for the N-body problem.
 
@@ -97,12 +94,9 @@ def _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO, include_pn=False, include_j
         Current time.
     v : array-like, length 6*N
         Current state.
-    p : array-like, length 1+N (+1 if include_pn) (+4 if include_j2)
-        Parameters: p[0]=G, p[1..N]=masses, plus an optional trailing speed
-        of light (exotides/relativity.py) if include_pn, plus an optional
-        trailing (heavy_idx, light_idx, J2, Re) block (exotides/j2.py) if
-        include_j2. Both extras can be present at once (PN block first,
-        then J2 block) provided the caller builds p in that order.
+    p : array-like, length 1+N (+1 if include_pn)
+        Parameters: p[0]=G, p[1..N]=masses, plus a trailing speed of light
+        (exotides/relativity.py) if include_pn.
     XVAR : ndarray, shape (MO+1, nvar+1)
         Output array filled with Taylor coefficients.
     ORDER : int
@@ -112,22 +106,11 @@ def _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO, include_pn=False, include_j
     include_pn : bool
         If True, add the pairwise "dominant mass" 1PN correction (see
         exotides/relativity.py) to the lighter body of each pair.
-    include_j2 : bool
-        If True, add the continuous J2 (oblateness) correction (see
-        exotides/j2.py) to one specific (heavy, light) pair.
     """
     VAR = len(v)
     N   = VAR // 6
     P   = N * (N - 1) // 2
     TT  = VAR + _PAIR_SLOTS * P
-
-    if include_j2:
-        if not has_j2_params(p, N):
-            raise ValueError(
-                "include_j2=True requires p to carry the trailing (heavy_idx, light_idx, "
-                "J2, Re) block -- see exotides.j2.append_j2_params"
-            )
-        j2_heavy_idx, j2_light_idx, j2_coefficient, j2_radius = read_j2_params(p, N)
 
     stride = MO + 1
 
@@ -165,11 +148,29 @@ def _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO, include_pn=False, include_j
         XX_flat[idx * stride] = v[idx - 1]
 
     G = p[0]
+    zero = gmpy2.mpfr("0.0") if is_mpfr else 0.0
+    gm = [G * p[1 + j] for j in range(N)]
+
+    if include_pn:
+        if not has_pn_params(p, N):
+            raise ValueError(
+                "include_pn=True requires p to carry the trailing speed-of-light "
+                "parameter -- see exotides.relativity.append_pn_params"
+            )
+        pn_c = pn_speed_of_light(p, N)
 
     for i in range(ORDER):
+        # Order-i coefficients of the accelerations, accumulated pair by
+        # pair: every pair term is computed once and added to both bodies
+        # with opposite signs.
+        acc_x = [zero] * N
+        acc_y = [zero] * N
+        acc_z = [zero] * N
+
         # ------------------------------------------------------------------
-        # 1. For every pair, build dx, dy, dz, r^2 and r^-3. These auxiliary
-        #    series are reused when the accelerations are summed.
+        # 1. For every pair, build dx, dy, dz, r^2 and r^-3 (auxiliary series
+        #    reused at the following orders) and add the pair's terms to the
+        #    accelerations of both bodies.
         # ------------------------------------------------------------------
         for j in range(N):
             for k in range(j + 1, N):
@@ -206,6 +207,19 @@ def _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO, include_pn=False, include_j
                 )
 
                 u_r3inv[i] = pow_mc_c(u_r2, -1.5, u_r3inv, i)
+
+                # Newtonian terms: a_j += G m_k d r^-3, a_k -= G m_j d r^-3,
+                # with d = r_k - r_j. Each body still receives its terms in
+                # increasing order of the other body's index.
+                qx = mul_mc(u_dx, u_r3inv, i)
+                qy = mul_mc(u_dy, u_r3inv, i)
+                qz = mul_mc(u_dz, u_r3inv, i)
+                acc_x[j] += gm[k] * qx
+                acc_y[j] += gm[k] * qy
+                acc_z[j] += gm[k] * qz
+                acc_x[k] -= gm[j] * qx
+                acc_y[k] -= gm[j] * qy
+                acc_z[k] -= gm[j] * qz
 
                 if include_pn:
                     # 1PN auxiliary series (see exotides/relativity.py for the
@@ -253,135 +267,41 @@ def _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO, include_pn=False, include_j
                     u_e[i] = mul_mc(u_d, u_r3inv, i)
                     u_c[i] = mul_mc(u_rvd, u_r3inv, i)
 
-                if include_j2 and j == j2_heavy_idx and k == j2_light_idx:
-                    # J2 auxiliary series (exotides/j2.py): r^-2, r^-5, z^2,
-                    # z^2/r^2 and the "brackets" (1-5z^2/r^2) and (3-5z^2/r^2)
-                    # of the oblateness acceleration -- dx,dy,dz here are
-                    # already (light - heavy), because append_j2_params
-                    # guarantees j2_heavy_idx < j2_light_idx.
-                    u_r2inv = XX_flat[(base + 14) * stride : (base + 15) * stride]
-                    u_r5inv = XX_flat[(base + 15) * stride : (base + 16) * stride]
-                    u_zz    = XX_flat[(base + 16) * stride : (base + 17) * stride]
-                    u_zzr2  = XX_flat[(base + 17) * stride : (base + 18) * stride]
-                    u_bx    = XX_flat[(base + 18) * stride : (base + 19) * stride]
-                    u_bz    = XX_flat[(base + 19) * stride : (base + 20) * stride]
-                    u_gx    = XX_flat[(base + 20) * stride : (base + 21) * stride]
-                    u_gy    = XX_flat[(base + 21) * stride : (base + 22) * stride]
-                    u_gz    = XX_flat[(base + 22) * stride : (base + 23) * stride]
-
-                    u_r2inv[i] = pow_mc_c(u_r2, -1.0, u_r2inv, i)
-                    u_r5inv[i] = pow_mc_c(u_r2, -2.5, u_r5inv, i)
-                    u_zz[i]    = mul_mc(u_dz, u_dz, i)
-                    u_zzr2[i]  = mul_mc(u_zz, u_r2inv, i)
-                    u_bx[i]    = (1.0 if i == 0 else 0.0) - 5.0 * u_zzr2[i]
-                    u_bz[i]    = (3.0 if i == 0 else 0.0) - 5.0 * u_zzr2[i]
-                    u_gx[i]    = mul_mc(u_dx, u_bx, i)
-                    u_gy[i]    = mul_mc(u_dy, u_bx, i)
-                    u_gz[i]    = mul_mc(u_dz, u_bz, i)
-
-        # ------------------------------------------------------------------
-        # 2. Sum the gravitational accelerations and write the next Taylor
-        #    coefficient of every state variable.
-        # ------------------------------------------------------------------
-        if include_pn:
-            if not has_pn_params(p, N):
-                raise ValueError(
-                    "include_pn=True requires p to carry the trailing speed-of-light "
-                    "parameter -- see exotides.relativity.append_pn_params"
-                )
-            pn_c = pn_speed_of_light(p, N)
-
-        for j in range(N):
-            ax = gmpy2.mpfr("0.0") if is_mpfr else 0.0
-            ay = gmpy2.mpfr("0.0") if is_mpfr else 0.0
-            az = gmpy2.mpfr("0.0") if is_mpfr else 0.0
-
-            for k in range(N):
-                if k == j:
-                    continue
-                p_j = j if j < k else k
-                p_k = k if j < k else j
-                pair_idx  = p_j * (2 * N - 1 - p_j) // 2 + p_k - p_j - 1
-                base = VAR + _PAIR_SLOTS * pair_idx
-
-                dx_row    = base + 1
-                dy_row    = base + 2
-                dz_row    = base + 3
-                r3inv_row = base + 5
-
-                u_dx    = XX_flat[dx_row    * stride : (dx_row    + 1) * stride]
-                u_dy    = XX_flat[dy_row    * stride : (dy_row    + 1) * stride]
-                u_dz    = XX_flat[dz_row    * stride : (dz_row    + 1) * stride]
-                u_r3inv = XX_flat[r3inv_row * stride : (r3inv_row + 1) * stride]
-
-                sign   = 1.0 if j < k else -1.0
-                factor = G * p[1 + k]
-
-                ax += sign * factor * mul_mc(u_dx,    u_r3inv, i)
-                ay += sign * factor * mul_mc(u_dy,    u_r3inv, i)
-                az += sign * factor * mul_mc(u_dz,    u_r3inv, i)
-
-                if include_pn and p[1 + j] <= p[1 + k]:
                     # Only the lighter body of the pair gets the correction
                     # (the "dominant mass" approximation -- see
                     # exotides/relativity.py). Tied masses get it both ways,
                     # which degrades gracefully into a symmetric-ish
                     # approximation rather than an arbitrary one-sided pick.
-                    u_dvx = XX_flat[(base +  6) * stride : (base +  7) * stride]
-                    u_dvy = XX_flat[(base +  7) * stride : (base +  8) * stride]
-                    u_dvz = XX_flat[(base +  8) * stride : (base +  9) * stride]
-                    u_e   = XX_flat[(base + 12) * stride : (base + 13) * stride]
-                    u_c   = XX_flat[(base + 13) * stride : (base + 14) * stride]
+                    # With r and v of the light body relative to the heavy
+                    # one (= -d and -dv for body j, +d and +dv for body k):
+                    # a_PN = -/+ (GM/c^2) (E d + 4 C dv).
+                    bx = mul_mc(u_e, u_dx, i) + 4.0 * mul_mc(u_c, u_dvx, i)
+                    by = mul_mc(u_e, u_dy, i) + 4.0 * mul_mc(u_c, u_dvy, i)
+                    bz = mul_mc(u_e, u_dz, i) + 4.0 * mul_mc(u_c, u_dvz, i)
+                    pn_scale = gm_heavy / (pn_c * pn_c)
+                    if p[1 + j] <= p[1 + k]:
+                        acc_x[j] -= pn_scale * bx
+                        acc_y[j] -= pn_scale * by
+                        acc_z[j] -= pn_scale * bz
+                    if p[1 + k] <= p[1 + j]:
+                        acc_x[k] += pn_scale * bx
+                        acc_y[k] += pn_scale * by
+                        acc_z[k] += pn_scale * bz
 
-                    gm_heavy = G * (p[1 + j] if p[1 + j] >= p[1 + k] else p[1 + k])
-                    pn_scale = (-sign) * gm_heavy / (pn_c * pn_c)
-
-                    ax += pn_scale * (mul_mc(u_e, u_dx, i) + 4.0 * mul_mc(u_c, u_dvx, i))
-                    ay += pn_scale * (mul_mc(u_e, u_dy, i) + 4.0 * mul_mc(u_c, u_dvy, i))
-                    az += pn_scale * (mul_mc(u_e, u_dz, i) + 4.0 * mul_mc(u_c, u_dvz, i))
-
-                if include_j2 and j == j2_light_idx and k == j2_heavy_idx:
-                    # Oblateness acceleration on the light body (e.g. the
-                    # Moon) due to the heavy one (e.g. the Earth).
-                    u_r5inv = XX_flat[(base + 15) * stride : (base + 16) * stride]
-                    u_gx    = XX_flat[(base + 20) * stride : (base + 21) * stride]
-                    u_gy    = XX_flat[(base + 21) * stride : (base + 22) * stride]
-                    u_gz    = XX_flat[(base + 22) * stride : (base + 23) * stride]
-
-                    gm_heavy = G * p[1 + j2_heavy_idx]
-                    j2_scale = -1.5 * j2_coefficient * gm_heavy * j2_radius * j2_radius
-
-                    ax += j2_scale * mul_mc(u_r5inv, u_gx, i)
-                    ay += j2_scale * mul_mc(u_r5inv, u_gy, i)
-                    az += j2_scale * mul_mc(u_r5inv, u_gz, i)
-                elif include_j2 and j == j2_heavy_idx and k == j2_light_idx:
-                    # Reaction on the heavy body (it conserves the pair's
-                    # linear momentum; there is no torque on its orientation,
-                    # which is assumed fixed here -- see exotides/j2.py).
-                    u_r5inv = XX_flat[(base + 15) * stride : (base + 16) * stride]
-                    u_gx    = XX_flat[(base + 20) * stride : (base + 21) * stride]
-                    u_gy    = XX_flat[(base + 21) * stride : (base + 22) * stride]
-                    u_gz    = XX_flat[(base + 22) * stride : (base + 23) * stride]
-
-                    gm_heavy = G * p[1 + j2_heavy_idx]
-                    j2_scale = -1.5 * j2_coefficient * gm_heavy * j2_radius * j2_radius
-                    reaction_scale = -j2_scale * p[1 + j2_light_idx] / p[1 + j2_heavy_idx]
-
-                    ax += reaction_scale * mul_mc(u_r5inv, u_gx, i)
-                    ay += reaction_scale * mul_mc(u_r5inv, u_gy, i)
-                    az += reaction_scale * mul_mc(u_r5inv, u_gz, i)
-
-            inext = i + 1
-
+        # ------------------------------------------------------------------
+        # 2. Write the next Taylor coefficient of every state variable.
+        # ------------------------------------------------------------------
+        inext = i + 1
+        for j in range(N):
             # Kinematic derivatives: dx/dt = vx, dy/dt = vy, dz/dt = vz.
             XX_flat[(6 * j + 1) * stride + inext] = XX_flat[(6 * j + 4) * stride + i] / inext
             XX_flat[(6 * j + 2) * stride + inext] = XX_flat[(6 * j + 5) * stride + i] / inext
             XX_flat[(6 * j + 3) * stride + inext] = XX_flat[(6 * j + 6) * stride + i] / inext
 
             # Dynamical derivatives: dv/dt = gravitational acceleration.
-            XX_flat[(6 * j + 4) * stride + inext] = ax / inext
-            XX_flat[(6 * j + 5) * stride + inext] = ay / inext
-            XX_flat[(6 * j + 6) * stride + inext] = az / inext
+            XX_flat[(6 * j + 4) * stride + inext] = acc_x[j] / inext
+            XX_flat[(6 * j + 5) * stride + inext] = acc_y[j] / inext
+            XX_flat[(6 * j + 6) * stride + inext] = acc_z[j] / inext
 
     # Copy only time and the state variables into the layout TidesSolver
     # expects; the auxiliary series remain an internal detail.
@@ -413,25 +333,30 @@ def nbody_mincseries(t, v, p, XVAR, ORDER, MO, use_numba=None):
       just use double precision" should decide that before building ``v``
       (``HierarchicalSystemTemplates.solve_nbody``, for instance, always
       integrates in double precision).
+    - ``"scalar"`` or ``"vectorized"``: like ``True``, and pick which of the
+      two Numba cores runs: one pair after another, or several pairs at once.
+      The coefficients are the same bit by bit; ``None`` and ``True`` take
+      the faster one for the number of bodies (scalar with 2 or 3).
     - ``False``: force the pure-Python core even when Numba is available
       (e.g. to benchmark against it, or work around a JIT issue).
     """
     is_mpfr = HAS_GMPY2 and isinstance(v[0], gmpy2.mpfr)
+    _fast_nbody.check_core(use_numba)
     if use_numba is None:
         use_numba = not is_mpfr and _fast_nbody.HAS_NUMBA
     elif use_numba:
         if is_mpfr:
             raise ValueError(
-                "use_numba=True is incompatible with arbitrary-precision "
+                f"use_numba={use_numba!r} is incompatible with arbitrary-precision "
                 "(gmpy2.mpfr) state -- Numba cannot JIT-compile mpfr objects"
             )
         if not _fast_nbody.HAS_NUMBA:
-            raise ValueError("use_numba=True requested but numba is not installed")
+            raise ValueError(f"use_numba={use_numba!r} requested but numba is not installed")
 
-    _report_nbody_setup(len(v) // 6, is_mpfr, use_numba)
+    _report_nbody_setup(len(v) // 6, is_mpfr, bool(use_numba))
 
     if use_numba:
-        return _fast_nbody.run_fast_newtonian(t, v, p, XVAR, ORDER, MO)
+        return _fast_nbody.run_fast_newtonian(t, v, p, XVAR, ORDER, MO, use_numba)
     return _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO)
 
 
@@ -449,29 +374,16 @@ def nbody_pn_mincseries(t, v, p, XVAR, ORDER, MO):
     return _nbody_mincseries_core(t, v, p, XVAR, ORDER, MO, include_pn=True)
 
 
-def nbody_j2_mincseries(t, v, p, XVAR, ORDER, MO):
-    """
-    WORK IN PROGRESS -- DO NOT USE YET.
+def _traced_equivalent(relativity, n_extra):
+    def generator_for(p):
+        from .forces import make_nbody_mincseries
+        return make_nbody_mincseries(len(p) - 1 - n_extra, relativity=relativity)
+    return generator_for
 
-    TIDES-compatible Taylor-series generator for N-body dynamics with a
-    continuous J2 (oblateness) correction on one (heavy, light) pair (see
-    exotides/j2.py) -- added as a genuine term in the same Taylor
-    recurrence as gravity, not as a discrete "kick" between separate
-    integration segments.
 
-    Parameter layout:
-        p = [G, m0, ..., mN-1, heavy_idx, light_idx, J2, Re]
-
-    Deliberately raises NotImplementedError: the recurrence below is
-    written but not yet validated against a known-correct J2 reference
-    (analytic nodal/apsidal precession rate, or an independent
-    reconstruction), so it must not be reachable through the public API
-    until that validation is done -- see exotides/j2.py's module docstring.
-    """
-    raise NotImplementedError(
-        "nbody_j2_mincseries is a work in progress and not yet validated -- "
-        "see exotides/j2.py"
-    )
+# The same equations as traced generators, for TidesSolver(precision="dd").
+nbody_mincseries.generator_for = _traced_equivalent(None, 0)
+nbody_pn_mincseries.generator_for = _traced_equivalent("pn", 1)
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +484,19 @@ def compute_energy(state, masses, G):
     Returns
     -------
     ndarray of length *steps* (or a scalar for a single snapshot).
+
+    An ``mpfr`` state is computed at its own precision, whatever the current
+    gmpy2 context, with float masses and G read as the decimals they print
+    as (as in the integration).
     """
+    state = np.asarray(state)
+    if HAS_GMPY2 and isinstance(state.flat[0], gmpy2.mpfr):
+        with state_context(state):
+            return _compute_energy(state, [keep_mpfr(m) for m in masses], keep_mpfr(G))
+    return _compute_energy(state, masses, G)
+
+
+def _compute_energy(state, masses, G):
     # Normalize to trajectory form so that both cases share one computation.
     is_trajectory = state.ndim == 2
     if not is_trajectory:

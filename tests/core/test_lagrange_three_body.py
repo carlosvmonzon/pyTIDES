@@ -1,5 +1,5 @@
 """
-tests/test_lagrange_three_body.py
+tests/core/test_lagrange_three_body.py
 
 Non-hierarchical N-body verification: Lagrange's equilateral-triangle
 homographic solution of the three-body problem (Lagrange 1772). Three
@@ -58,16 +58,24 @@ condition.
 """
 
 import math
+import sys
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import numpy as np
 from types import SimpleNamespace
 
-from helpers import PYTHON_DIR, configure_precision, solver_settings
 from exotides.core import TidesSolver
 from exotides.nbody import nbody_mincseries, unpack_state, pack_state, compute_energy, vector_norm
 from exotides.plotting import animate_orbit, plot_orbit
+
+# tests/ on sys.path for the shared helpers package, also when this file runs as a script.
+_TESTS_DIR = str(Path(__file__).resolve().parents[1])
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from helpers import PYTHON_DIR, configure_precision, solver_settings  # noqa: E402
 
 
 PAIRS = [(0, 1), (0, 2), (1, 2)]

@@ -1,5 +1,5 @@
 """
-tests/test_kozai_nbody.py
+tests/hierarchy/test_kozai_nbody.py
 
 N-body verification of Kozai-Lidov oscillations: in a hierarchical triple
 where the outer companion's orbit is highly inclined relative to the inner
@@ -34,17 +34,25 @@ attributable to the cycle) and well before ``TEND``.
 """
 
 import math
+import sys
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import numpy as np
 
-from helpers import PYTHON_DIR, build_system, assert_single_terminal_collision
 from exotides.core import TidesSolver
 from exotides.events import collision_event
 from exotides.nbody import nbody_mincseries, unpack_state
 from exotides.orbital import cartesian_to_keplerian
 from exotides.plotting import animate_orbit, plot_orbital_elements
+
+# tests/ on sys.path for the shared helpers package, also when this file runs as a script.
+_TESTS_DIR = str(Path(__file__).resolve().parents[1])
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from helpers import PYTHON_DIR, build_system, assert_single_terminal_collision  # noqa: E402
 
 G_AU_MSUN_YR = 4.0 * math.pi ** 2
 M_JUP = 9.543e-4      # Jupiter mass, in solar masses
