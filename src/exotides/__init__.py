@@ -32,6 +32,8 @@ from .core import (
     sin_mc,
     cos_mc,
     vector_norm,
+    vector_error_groups,
+    ORDER_RULES,
     HAS_GMPY2,
     gmpy2,
 )
@@ -56,7 +58,24 @@ from .hierarchy import (
 
 from .plotting import save_figure
 
-from .events import Event, collision_event, all_pairs_collision_events
+from .events import Event, all_pairs_collision_events, closest_approach_event, collision_event
+
+from .generic import make_mincseries
+
+from .forces import Force, lense_thirring, linear_drag, make_nbody_mincseries
+
+from .jacobi import JacobiTransform, make_jacobi_mincseries
+
+from .analysis.variational import VariationalSystem, VariationalResult
+
+
+from .integrators.close_approach import CloseApproachIntegrator
+
+from .analysis.ensemble import megno_ensemble, run_ensemble, solve_hierarchy_ensemble
+
+from .integrators.doubledouble import solve_dd
+
+from .analysis.secular import SecularHierarchy, SecularTriple, SinglyAveragedTriple
 
 # Public API of the package: importing from exotides exposes only these
 # functions and classes and keeps the implementation details internal.
@@ -66,6 +85,7 @@ __all__ = [
     "mul_mc", "div_mc", "inv_mc", "exp_mc", "pow_mc_c", "log_mc",
     "sin_mc", "cos_mc",
     "HAS_GMPY2", "gmpy2", "vector_norm",
+    "vector_error_groups", "ORDER_RULES",
     # N-body
     "nbody_mincseries",
     "pack_state", "unpack_state",
@@ -82,4 +102,22 @@ __all__ = [
     "Event",
     "collision_event",
     "all_pairs_collision_events",
+    "closest_approach_event",
+    # Generic right-hand sides and user forces
+    "make_mincseries",
+    "Force", "lense_thirring", "linear_drag", "make_nbody_mincseries",
+    # Hierarchical Jacobi coordinates
+    "JacobiTransform", "make_jacobi_mincseries",
+    # Variational equations and chaos indicators
+    "VariationalSystem", "VariationalResult",
+    # Binaries that become very eccentric: Jacobi coordinates, regularised
+    # (KS, or a Sundman time transformation) while needed; the building
+    # blocks are in exotides.integrators.close_approach
+    "CloseApproachIntegrator",
+    # Parallel ensembles
+    "run_ensemble", "solve_hierarchy_ensemble", "megno_ensemble",
+    # Double-double arithmetic, in one call (also TidesSolver(precision="dd"))
+    "solve_dd",
+    # Averaged hierarchies
+    "SecularHierarchy", "SecularTriple", "SinglyAveragedTriple",
 ]
