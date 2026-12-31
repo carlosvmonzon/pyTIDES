@@ -1,0 +1,853 @@
+% Mathematics and physics of pyTIDES. Compile with: latexmk -pdf mathematics.tex
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{lmodern,microtype}
+\usepackage{booktabs,longtable,array,calc}
+\usepackage[round]{natbib}
+\usepackage[hidelinks,pdftitle={Mathematics and physics of pyTIDES},pdfauthor={Carlos Vázquez Monzón}]{hyperref}
+\newcommand{\doi}[1]{\href{https://doi.org/#1}{doi:\nolinkurl{#1}}}
+\providecommand{\tightlist}{\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt plus 2pt}
+\setlength{\bibsep}{4pt}
+\renewcommand{\arraystretch}{1.3}
+\allowdisplaybreaks
+\emergencystretch=2em
+\title{Mathematics and physics of pyTIDES}
+\author{Carlos Vázquez Monzón}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{plain}
+
+This document describes the equations that the package integrates and the numerical method that
+integrates them, with the approximations made in each case. The \texttt{README} explains how to use
+each feature, and \path{docs/design-notes.md} where the package sits relative to other codes.
+
+\tableofcontents
+\bigskip
+
+\section{Notation}\label{sec:1}
+
+{\small
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\linewidth - 2\tabcolsep) * \real{0.28}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 2\tabcolsep) * \real{0.72}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Symbol
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Meaning
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\(m_i\), \(\mu_i = G m_i\) & mass and gravitational parameter of body
+\(i\) \\
+\(\mathbf r_i\), \(\mathbf v_i\), \(\mathbf a_i\) & barycentric
+position, velocity and acceleration \\
+\(\mathbf r_{ij} = \mathbf r_j - \mathbf r_i\), \(r_{ij}\) & separation
+of a pair, from \(i\) to \(j\), and its length \\
+\(u^{[k]}\) & normalised Taylor coefficient of order \(k\) of \(u(t)\):
+the \(k\)-th derivative over \(k!\) \\
+\(a, e, i, \Omega, \omega, \nu\) & semi-major axis, eccentricity,
+inclination, node, argument of pericentre, true anomaly \\
+\(c\) & speed of light \\
+\end{longtable}}
+
+The units are free: they are those of the value given to \(G\) (1 by
+default). Angles are in radians.
+
+\section{The Taylor series method}\label{sec:2}
+
+\noindent\emph{Code:} \path{src/exotides/core.py},
+\path{src/exotides/generic/},
+\path{src/exotides/events.py},
+\path{src/exotides/integrators/doubledouble.py}.
+
+\subsection{The series}\label{sec:2.1}
+
+For \(\dot{\mathbf y} = \mathbf f(t, \mathbf y, \mathbf p)\), one step
+advances the solution with its Taylor polynomial of order \(p\),
+
+\[
+\mathbf y(t_n + h) \simeq \sum_{k=0}^{p} \mathbf y^{[k]} h^k ,
+\qquad
+\mathbf y^{[k+1]} = \frac{\mathbf f^{[k]}}{k+1} .
+\]
+
+The coefficients \(\mathbf f^{[k]}\) are not obtained by symbolic
+differentiation. The right-hand side is decomposed into elementary
+operations, and each has a recurrence that gives its order-\(k\)
+coefficient from those of its operands up to order \(k\). This is
+automatic differentiation, exact up to round-off:
+
+\[
+\begin{aligned}
+w = uv: \quad & w^{[k]} = \sum_{j=0}^{k} u^{[j]} v^{[k-j]} \\
+w = u/v: \quad & w^{[k]} = \frac{1}{v^{[0]}} \Big( u^{[k]} - \sum_{j=1}^{k} v^{[j]} w^{[k-j]} \Big) \\
+w = u^{\alpha}: \quad & w^{[k]} = \frac{1}{k\, u^{[0]}} \sum_{j=0}^{k-1} \big( \alpha (k-j) - j \big)\, w^{[j]} u^{[k-j]} \\
+w = e^{u}: \quad & w^{[k]} = \frac{1}{k} \sum_{j=0}^{k-1} (k-j)\, w^{[j]} u^{[k-j]} \\
+w = \ln u: \quad & w^{[k]} = \frac{1}{k\, u^{[0]}} \Big( k\, u^{[k]} - \sum_{j=1}^{k-1} (k-j)\, u^{[j]} w^{[k-j]} \Big) \\
+s = \sin u,\ q = \cos u: \quad & s^{[k]} = \frac{1}{k} \sum_{j=1}^{k} j\, u^{[j]} q^{[k-j]} , \qquad
+q^{[k]} = -\frac{1}{k} \sum_{j=1}^{k} j\, u^{[j]} s^{[k-j]}
+\end{aligned}
+\]
+
+The power, exponential and logarithm come from the differential equation
+that each satisfies (\(u \dot w = \alpha w \dot u\),
+\(\dot w = w \dot u\) and \(u \dot w = \dot u\)). Every recurrence costs
+a number of operations proportional to \(k\), so a step of order \(p\)
+costs \(O(p^2)\).
+
+\texttt{make\_mincseries} performs the decomposition: it evaluates a
+Python right-hand side once with placeholder values that record each
+operation, and then replays the list at every order.
+
+\subsection{Order and step size}\label{sec:2.2}
+
+Let \(\varepsilon\) be the error tolerance per step. If the radius of
+convergence is \(\rho\), the term of order \(p\) has the size of
+\(\varepsilon\) for \(h \simeq \rho\,\varepsilon^{1/p}\). The
+cost per unit of time, \(p^2 / h\), is then smallest for
+
+\[
+p = -\tfrac{1}{2} \ln \varepsilon ,
+\qquad
+h \simeq \rho\, e^{-2} ,
+\]
+
+so more precision is obtained with a higher order and not with a shorter
+step. The default rule (\texttt{order\_rule="jorba-zou"}, \citealt{jorba}) and that of the C TIDES (\texttt{"tides"}) are
+
+\[
+p = \Big\lceil -\tfrac{1}{2} \ln \varepsilon + 1 \Big\rceil ,
+\qquad
+p = \Big\lfloor -\tfrac{1}{2} \log_{10} \varepsilon \Big\rfloor + 5 ,
+\]
+
+limited to the interval from \texttt{minord} to \texttt{maxord}, with
+
+\[
+\varepsilon = \min \Big( \frac{\varepsilon_{abs}}{\min(\Vert \mathbf y_n \Vert, \Vert \mathbf y_{n-1} \Vert)},\ \varepsilon_{rel} \Big),
+\]
+
+in the infinity norm. The step follows from the last two coefficients
+\citep{abad}. With \(q\) the highest order whose coefficient is
+not zero,
+
+\[
+h = 0.95\, \min \left[ \left( \frac{\tau}{\Vert \mathbf y^{[q-1]} \Vert} \right)^{1/(q-1)},
+\left( \frac{\tau}{\Vert \mathbf y^{[q]} \Vert} \right)^{1/q} \right],
+\qquad
+\tau = \varepsilon_{abs} + \varepsilon_{rel} \max(\Vert \mathbf y_n \Vert, \Vert \mathbf y_{n-1} \Vert),
+\]
+
+and it may not change by more than a factor of 100 from one step to the
+next. The tolerance bounds the last terms kept in each step; the global
+error is the accumulated effect of all the steps, and is not bounded by
+it.
+
+\emph{Error groups.} With \texttt{error\_groups}, \(\tau\) and \(h\) are
+computed for each group of variables with its own norm, and the smallest
+step is taken. Each group is then accurate relative to its own size,
+which is what Jacobi coordinates (\S\ref{sec:4.3}) need.
+
+\emph{A limitation.} The rule takes the last nonzero coefficient as an
+estimate of the truncated terms. If the solution is a polynomial of low
+degree in \(t\), nothing is truncated but the rule cannot know: for
+uniform motion (\(q = 1\)) the step is of the order of
+\(\tau / \Vert \mathbf y^{[1]} \Vert\), far shorter than necessary. This
+does not happen between bodies that attract each other.
+
+\subsection{Round-off}\label{sec:2.3}
+
+The state is advanced with compensated (Kahan) summation. With
+\(\Delta\) the increment of the step and \(\mathbf z\) the compensation,
+initially zero, in floating-point arithmetic:
+
+\[
+\mathbf d = \Delta + \mathbf z_n , \qquad
+\mathbf y_{n+1} = \mathbf y_n + \mathbf d , \qquad
+\mathbf z_{n+1} = (\mathbf y_n - \mathbf y_{n+1}) + \mathbf d .
+\]
+
+What is lost when the small increment is added to the large state is
+kept for the next step.
+
+The same equations can be integrated in three arithmetics:
+\texttt{double} (53 bits), \texttt{dd} (double-double, 106 bits, about
+32 digits) and \texttt{mpfr} (any precision). A double-double number is
+an unevaluated sum of two doubles. Its operations are built on sums and
+products whose rounding error is computed exactly; for a sum \citep{hida},
+with \(\oplus\), \(\ominus\) the rounded operations,
+
+\[
+s = a \oplus b , \quad b' = s \ominus a , \quad
+\delta = \big( a \ominus (s \ominus b') \big) \oplus (b \ominus b')
+\quad \Longrightarrow \quad a + b = s + \delta \ \text{ exactly.}
+\]
+
+\subsection{Dense output and events}\label{sec:2.4}
+
+The Taylor polynomial of a step is valid throughout the step. Output at
+any time is therefore an evaluation of the polynomial, and does not
+affect the steps.
+
+An event is a zero, a minimum or a maximum of a function
+\(g(t, \mathbf y(t))\). In each step \(g\) is evaluated on the
+polynomial at the ends of 8 equal parts. A change of sign is refined by
+bisection, to \(10^{-13}\) in double precision and to the working
+precision otherwise. Where \(g\) approaches zero without changing sign,
+a golden-section search looks for two crossings within the same part (a
+grazing collision). An extremum is a change of sign of \(\dot g\),
+refined by bisection in the same way. The derivative is computed with
+central differences of order \(2m\), \(m \ge 5\), on the polynomial:
+
+\[
+\delta\, \dot g(t) \simeq \sum_{k=1}^{m} c_k \big[ g(t + k \delta) - g(t - k \delta) \big] ,
+\qquad
+c_k = \frac{(-1)^{k+1} (m!)^2}{k\, (m-k)!\, (m+k)!} .
+\]
+
+A collision is the zero of \(r_{ij} - (R_i + R_j)\) with \(r_{ij}\)
+decreasing, and a closest approach the minimum of \(r_{ij}^2\), which is
+smooth however small the distance.
+
+\section{The N-body problem}\label{sec:3}
+
+\noindent\emph{Code:} \path{src/exotides/nbody.py},
+\path{src/exotides/forces.py}.
+
+The accelerations are the sum of independent parts, each of them
+optional except the first:
+
+\[
+\mathbf a_i = \underbrace{\sum_{j \ne i} \mu_j \frac{\mathbf r_{ij}}{r_{ij}^3}}_{\text{Newton}}
++ \underbrace{\mathbf a_i^{1PN}}_{\text{\S\ref{sec:5.1} or \S\ref{sec:5.2}}}
++ \underbrace{\mathbf a_i^{zonal}}_{\text{\S\ref{sec:6}}}
++ \underbrace{\sum_{F} \mathbf a_i^{F}(t, \mathbf r, \mathbf v)}_{\text{user forces, \S\ref{sec:5.3}}} .
+\]
+
+Without the optional parts, the energy, linear momentum and angular
+momentum are conserved:
+
+\[
+E = \sum_i \tfrac{1}{2} m_i v_i^2 - \sum_{i<j} \frac{G m_i m_j}{r_{ij}} ,
+\qquad
+\mathbf P = \sum_i m_i \mathbf v_i ,
+\qquad
+\mathbf L = \sum_i m_i\, \mathbf r_i \times \mathbf v_i .
+\]
+
+The integrator does not impose these laws (it is not symplectic): their
+drift measures its error.
+
+A user force (\texttt{Force}) is any function of the time, the positions
+and the velocities that returns one acceleration per body. The package
+has two ready-made: the Lense-Thirring terms (\S\ref{sec:5.3}) and a linear drag,
+\(\mathbf a_i = -\gamma (\mathbf v_i - \mathbf v_j)\), under which a
+circular orbit around a dominant mass decays as
+\(a(t) = a_0 e^{-2 \gamma t}\) while \(\gamma\) is much smaller than the
+orbital frequency.
+
+\section{Hierarchies: elements, trees and Jacobi coordinates}\label{sec:4}
+
+\noindent\emph{Code:} \path{src/exotides/orbital.py},
+\path{src/exotides/hierarchy.py},
+\path{src/exotides/jacobi.py}.
+
+\subsection{Keplerian elements}\label{sec:4.1}
+
+For a relative orbit of gravitational parameter \(\mu = G M\), with
+\(M\) the total mass of what it joins, and semi-latus rectum
+\(\ell = a (1 - e^2)\), the state in the frame of the orbital plane is
+
+\[
+r = \frac{\ell}{1 + e \cos \nu} , \qquad
+\mathbf r = r\, (\cos \nu, \sin \nu, 0) , \qquad
+\mathbf v = \sqrt{\mu / \ell}\; (-\sin \nu,\ e + \cos \nu,\ 0) ,
+\]
+
+rotated to the inertial frame by
+\(R_z(\Omega)\,R_x(i)\,R_z(\omega)\). In the opposite
+direction, the osculating elements come from the angular momentum and
+eccentricity vectors and the energy,
+
+\[
+\mathbf h = \mathbf r \times \mathbf v , \qquad
+\mathbf e = \frac{\mathbf v \times \mathbf h}{\mu} - \frac{\mathbf r}{r} , \qquad
+a = \left( \frac{2}{r} - \frac{v^2}{\mu} \right)^{-1} .
+\]
+
+\subsection{The tree}\label{sec:4.2}
+
+A hierarchy of \(N\) bodies is a binary tree of \(N - 1\) orbits. Each
+orbit joins an \emph{inner} subsystem I and an \emph{outer} subsystem O,
+which are single bodies or orbits themselves. The tree is built by
+joining subsystems in order of increasing semi-major axis: at each
+orbit, a body with everything already bound to it is joined to its
+parent with everything already interior.
+
+The elements of an orbit describe the vector from the barycentre of I to
+that of O, with \(\mu = G (M_I + M_O)\). Starting from the barycentre
+\(\mathbf X\) of the whole system at the origin, and going down the tree
+with \(\mathbf w\) the relative vector of each orbit and
+\(M = M_I + M_O\),
+
+\[
+\mathbf X_I = \mathbf X - \frac{M_O}{M} \mathbf w , \qquad
+\mathbf X_O = \mathbf X + \frac{M_I}{M} \mathbf w ,
+\]
+
+and the same for the velocities. The initial conditions are barycentric
+by construction.
+
+For the moons of the catalogue, a warning is given if the semi-major
+axis exceeds 0.4 Hill radii of the planet,
+\(r_H = a_p (m_p / 3 M_{\ast})^{1/3}\); prograde moons become unstable
+at about 0.49 \citep{domingos}.
+
+\subsection{Hierarchical Jacobi coordinates}\label{sec:4.3}
+
+With \texttt{coordinates="jacobi"} the state holds the barycentre
+\(\mathbf w_0\) and the relative vector
+\(\mathbf w_k = \mathbf X_O - \mathbf X_I\) of every orbit \(k\). This
+is a linear map, \(\mathbf w_k = \sum_b A_{kb} \mathbf r_b\), whose
+inverse is
+
+\[
+\mathbf r_b = \mathbf w_0 + \sum_{k=1}^{N-1} c_{bk} \mathbf w_k ,
+\qquad
+c_{bk} = \begin{cases} -M_O / M & b \in I_k \\ +M_I / M & b \in O_k \\ 0 & \text{otherwise.} \end{cases}
+\]
+
+The separation of a pair is
+\(\mathbf r_{ij} = \sum_k (c_{jk} - c_{ik}) \mathbf w_k\). The
+coefficient is exactly \(\pm 1\) for the orbit that separates the two
+bodies and exactly 0 for the orbits that have both on the same side, so
+the separation of a close pair is never the difference of two large
+vectors. The Newtonian equations are
+
+\[
+\ddot{\mathbf w}_k = \sum_{i<j} G \big( A_{ki} m_j - A_{kj} m_i \big) \frac{\mathbf r_{ij}}{r_{ij}^3} ,
+\]
+
+which contain the Kepler term of the orbit and the tidal terms of the
+other bodies. The remaining accelerations of \S\ref{sec:3} are computed for the
+bodies and transformed with \(A\). Each vector is an error group (\S\ref{sec:2.2}),
+except those of the barycentre, which are left out of the error control.
+The solution is the same as in barycentric coordinates; what decreases
+is the round-off of the tight orbits.
+
+\section{Relativity}\label{sec:5}
+
+\noindent\emph{Code:} \path{src/exotides/relativity.py},
+\path{src/exotides/forces.py}
+(\texttt{lense\_thirring}).
+
+All the terms are of first post-Newtonian order (1PN, \(1/c^2\)). There
+is no gravitational radiation, which appears at order 2.5PN.
+
+\subsection{\texorpdfstring{Pairwise correction
+(\texttt{physics="pn"})}{Pairwise correction (physics="pn")}}\label{sec:5.1}
+
+In each pair the lighter body \(i\) moves as a test particle in the
+field of the heavier one \(j\) \citep{anderson}. With
+\(\mathbf r\) and \(\mathbf v\) the position and velocity of \(i\)
+relative to \(j\),
+
+\[
+\mathbf a_i^{1PN} = \sum_j \frac{\mu_j}{c^2 r^3} \left[ \left( \frac{4 \mu_j}{r} - v^2 \right) \mathbf r
++ 4 (\mathbf r \cdot \mathbf v)\, \mathbf v \right] .
+\]
+
+If the two masses are equal, both receive it. It is accurate when one
+mass dominates each pair, and a warning is given when the ratio is less
+than 10. The heavier body receives no reaction, so the linear momentum
+is conserved only up to terms of the order of the correction itself.
+
+\subsection{\texorpdfstring{Einstein-Infeld-Hoffmann equations
+(\texttt{physics="eih"})}{Einstein-Infeld-Hoffmann equations (physics="eih")}}\label{sec:5.2}
+
+For any mass ratio, with the cross terms between three bodies, in
+harmonic coordinates (\citealt{einstein}; in the form of \citealt{newhall}, with \(\beta = \gamma = 1\)):
+
+\[
+\begin{aligned}
+\mathbf a_i = {} & \sum_{j \ne i} \frac{\mu_j \mathbf r_{ij}}{r_{ij}^3} \Big\{ 1 + \frac{1}{c^2} \Big[
+- 4 \sum_{l \ne i} \frac{\mu_l}{r_{il}} - \sum_{l \ne j} \frac{\mu_l}{r_{jl}}
++ v_i^2 + 2 v_j^2 - 4\, \mathbf v_i \cdot \mathbf v_j \\
+& \qquad\qquad - \frac{3}{2} \Big( \frac{\mathbf r_{ij} \cdot \mathbf v_j}{r_{ij}} \Big)^2
++ \frac{1}{2}\, \mathbf r_{ij} \cdot \mathbf a_j^N \Big] \Big\} \\
+& - \frac{1}{c^2} \sum_{j \ne i} \frac{\mu_j}{r_{ij}^3}
+\big[ \mathbf r_{ij} \cdot (4 \mathbf v_i - 3 \mathbf v_j) \big] (\mathbf v_i - \mathbf v_j)
++ \frac{7}{2 c^2} \sum_{j \ne i} \frac{\mu_j \mathbf a_j^N}{r_{ij}} .
+\end{aligned}
+\]
+
+The accelerations \(\mathbf a_j^N\) on the right are the Newtonian ones
+of point masses; the difference is of order \(1/c^4\).
+
+Both models turn the pericentre of a two-body orbit, per revolution, by
+
+\[
+\Delta \omega = \frac{6 \pi G M}{c^2 a (1 - e^2)} ,
+\]
+
+where \(M\) is the total mass with \texttt{"eih"} and the mass of the
+heavier body with \texttt{"pn"}.
+
+\subsection{Rotation of a body (Lense-Thirring)}\label{sec:5.3}
+
+\texttt{lense\_thirring} adds the leading spin-orbit terms of a rotating
+body \(o\). With \(\mathbf s\) its spin angular momentum per unit mass,
+\(\mathbf d = \mathbf r_j - \mathbf r_o\), \(r = \vert \mathbf d \vert\)
+and \(\mathbf w = \mathbf v_j - \mathbf v_o\),
+
+\[
+\begin{aligned}
+\mathbf a_j &= \frac{2 \mu_o}{c^2 r^3} \left[ \mathbf w \times \mathbf s
++ \frac{3 (\mathbf d \cdot \mathbf s)}{r^2}\, \mathbf d \times \mathbf w \right] , \\
+\mathbf a_o &= \frac{\mu_j}{c^2 r^3} \left[ 3\, \mathbf w \times \mathbf s
++ \frac{3 (\mathbf d \cdot \mathbf w)}{r^2}\, \mathbf s \times \mathbf d
+- \frac{6\, \mathbf d \cdot (\mathbf w \times \mathbf s)}{r^2}\, \mathbf d \right] .
+\end{aligned}
+\]
+
+These are the terms for the covariant spin supplementary condition. The
+node of the orbit precesses at the rate \citep{barker}
+
+\[
+\dot \Omega = \frac{2 G m_o s}{c^2 a^3 (1 - e^2)^{3/2}} \left( 1 + \frac{3 m_j}{4 m_o} \right) ,
+\]
+
+and the conserved momentum is
+\(\sum_i m_i \mathbf v_i - \sum_j G m_o m_j\,(\mathbf s \times \mathbf d) / (c^2 r^3)\).
+The spin is fixed.
+
+\section{Oblate bodies}\label{sec:6}
+
+\noindent\emph{Code:} \path{src/exotides/zonal.py}.
+
+A body \(o\) with rotational symmetry about the unit vector
+\(\mathbf k\), equatorial radius \(R\) and zonal coefficients \(J_n\)
+has the external potential
+
+\[
+\Phi(\mathbf d) = -\frac{\mu_o}{r} \left[ 1 - \sum_{n \ge 2} J_n \left( \frac{R}{r} \right)^n P_n(\zeta) \right] ,
+\qquad \zeta = \frac{\mathbf d \cdot \mathbf k}{r} ,
+\]
+
+with \(P_n\) the Legendre polynomials. The even harmonics describe the
+flattening, and the odd ones the asymmetry between the two hemispheres.
+The degree \(n\) accelerates every other body \(j\) and, with the
+reaction, the oblate body itself:
+
+\[
+\mathbf a_j = \mu_o\, \mathbf f_n , \qquad \mathbf a_o = -\mu_j\, \mathbf f_n , \qquad
+\mathbf f_n = \frac{J_n R^n}{r^{n+3}} \left[ P_{n+1}'(\zeta)\, \mathbf d - r P_n'(\zeta)\, \mathbf k \right] .
+\]
+
+For \(n = 2\),
+
+\[
+\mathbf f_2 = -\frac{3 J_2 R^2}{2 r^5} \left[ (1 - 5 \zeta^2)\, \mathbf d + 2 r \zeta\, \mathbf k \right] .
+\]
+
+The derivatives are evaluated without square roots through
+\(D_n = (R/r)^{n-1} P_n'(\zeta)\), with
+\(z = R\,(\mathbf d \cdot \mathbf k) / r^2\) and
+\(w = R^2 / r^2\):
+
+\[
+D_1 = 1 , \qquad D_2 = 3 z , \qquad n D_{n+1} = (2n + 1)\, z D_n - (n + 1)\, w D_{n-1} .
+\]
+
+The potential energy added to that of \S\ref{sec:3} is, for each pair,
+
+\[
+U_{oj} = \frac{G m_o m_j}{r} \sum_n J_n \left( \frac{R}{r} \right)^n P_n(\zeta) .
+\]
+
+To first order, \(J_2\) turns the node and the pericentre of an orbit at
+the mean rates
+
+\[
+\dot \Omega = -\frac{3}{2}\, n_0 J_2 \left( \frac{R}{\ell} \right)^2 \cos i , \qquad
+\dot \omega = \frac{3}{4}\, n_0 J_2 \left( \frac{R}{\ell} \right)^2 (5 \cos^2 i - 1) ,
+\]
+
+with \(n_0 = \sqrt{\mu / a^3}\), \(\mu = G (m_o + m_j)\),
+\(\ell = a (1 - e^2)\) and \(i\) measured from the equator of the body.
+
+Several bodies may be oblate. Their axes are fixed in space, so the
+total angular momentum is not conserved, only its component along
+\(\mathbf k\) when all the axes are parallel (and with Newtonian
+gravity). With relativity the zonal terms are added to the 1PN ones
+without the cross terms, of order \(J_n v^2 / c^2\).
+
+\section{Very eccentric binaries}\label{sec:7}
+
+\noindent\emph{Code:} \path{src/exotides/integrators/close_approach/}.
+
+Near the pericentre of an orbit with \(e \to 1\) the steps are very
+short, and the kinetic and potential energies, about \(2 / (1 - e)\)
+times larger than the energy of the orbit, cancel each other and magnify
+the round-off. Both problems are reduced by a change of variables; the
+integrator is the same.
+
+\subsection{Time transformation (Sundman)}\label{sec:7.1}
+
+The independent variable becomes a fictitious time \(s\), and \(t\) one
+more state variable:
+
+\[
+\frac{dt}{ds} = g(\mathbf y) , \qquad \frac{d \mathbf y}{ds} = g(\mathbf y)\, \mathbf f(t, \mathbf y, \mathbf p) .
+\]
+
+For one pair \(g = r_{ij}^{\alpha}\). With \(\alpha = 1\), \(s\) is
+proportional to the eccentric anomaly of a Kepler orbit; the default,
+\(\alpha = 3/2\), follows the local time scale of the orbit. Without a
+particular pair, \(g = U^{-\alpha}\) with
+\(U = \sum_{i< j} m_i m_j / r_{ij}\) \citep{mikkola,preto}. The equations are still singular at a collision.
+
+\subsection{Kustaanheimo-Stiefel regularisation}\label{sec:7.2}
+
+The relative vector of the pair is written with a 4-vector
+\(\mathbf u\):
+
+\[
+\begin{pmatrix} \mathbf r \\ 0 \end{pmatrix} = L(\mathbf u)\, \mathbf u , \qquad
+L(\mathbf u) = \begin{pmatrix} u_1 & -u_2 & -u_3 & u_4 \\ u_2 & u_1 & -u_4 & -u_3 \\ u_3 & u_4 & u_1 & u_2 \\ u_4 & -u_3 & u_2 & -u_1 \end{pmatrix} ,
+\qquad r = \vert \mathbf u \vert^2 .
+\]
+
+With \(dt = r\,ds\), primes for \(d/ds\),
+\(\mathbf w = \mathbf u'\), the Kepler energy
+\(h = v^2 / 2 - G (m_i + m_j) / r\) and \(\mathbf P\) the relative
+acceleration that the other bodies cause (completed with a zero), the
+equations are \citep{stiefel}
+
+\[
+\mathbf w' = \frac{h}{2} \mathbf u + \frac{r}{2} L^T \mathbf P , \qquad
+h' = 2\, \mathbf w \cdot L^T \mathbf P , \qquad
+t' = r , \qquad
+\mathbf v = \frac{2}{r} L(\mathbf u)\, \mathbf w .
+\]
+
+Without perturbations \(\mathbf u\) is a harmonic oscillator: there is
+no singularity at \(r = 0\), and the pericentre is no longer special.
+The barycentre of the pair and the other bodies are integrated in the
+same variable \(s\). This mode is only for Newtonian point masses.
+
+\subsection{Switching}\label{sec:7.3}
+
+\texttt{CloseApproachIntegrator} uses Jacobi coordinates until the
+osculating eccentricity of a binary at the bottom of the tree rises
+through 0.9, which is located as an event. The pair is then regularised
+(KS with Newtonian gravity, and Sundman with \(\alpha = 3/2\) for any
+other physics) until its eccentricity falls through 0.85. One pair is
+regularised at a time.
+
+\section{Averaged equations}\label{sec:8}
+
+\noindent\emph{Code:} \path{src/exotides/analysis/secular.py}.
+
+For evolutions much longer than the orbital periods, the interaction is
+averaged over the orbits. The semi-major axes are then constant, and
+each orbit is described by two vectors,
+
+\[
+\mathbf j = \sqrt{1 - e^2}\; \hat{\mathbf n} , \qquad \mathbf e = e\, \hat{\mathbf p} ,
+\]
+
+along the normal of the orbit and towards the pericentre.
+
+\subsection{Expansion}\label{sec:8.1}
+
+In the Jacobi vectors of the tree, the Hamiltonian is a sum of Kepler
+problems plus the interaction between the two sides of each orbit,
+expanded in the ratio of the size of the inner orbits to the distance.
+The dipole vanishes, because each side is measured from its barycentre.
+The quadrupole and octupole are retained.
+
+For triples these are the classical terms \citep{ford,naoz}, in the vector form of \citet{liu}. In what follows, lower case is for an inner orbit \(k\) with masses
+\(m_1\), \(m_2\) (inner and outer side), \(M_k = m_1 + m_2\) and
+\(\mu_k = m_1 m_2 / M_k\) (here a reduced mass), and capitals are for
+the orbit \(K\) that contains it, with \(M'\) the mass on the side of
+\(K\) opposite to \(k\), \(J = \sqrt{1 - E^2}\) and \(\hat{\mathbf N}\)
+its normal. The upper sign applies if \(k\) is on the inner side of
+\(K\).
+
+\emph{Quadrupole:}
+
+\[
+\Phi_2 = \frac{G \mu_k M' a^2}{8 A^3 J^3}
+\left[ 1 - 6 e^2 - 3 (\mathbf j \cdot \hat{\mathbf N})^2 + 15 (\mathbf e \cdot \hat{\mathbf N})^2 \right] .
+\]
+
+\emph{Octupole:}
+
+\[
+\begin{aligned}
+\Phi_3 = \pm \frac{15}{64} \frac{G \mu_k M' (m_1 - m_2)\, a^3}{M_k A^4 J^5} \Big\{ &
+(\mathbf e \cdot \mathbf E) \big[ 8 e^2 - 1 - 35 (\mathbf e \cdot \hat{\mathbf N})^2 + 5 (\mathbf j \cdot \hat{\mathbf N})^2 \big] \\
+& + 10 (\mathbf e \cdot \hat{\mathbf N}) (\mathbf j \cdot \hat{\mathbf N}) (\mathbf j \cdot \mathbf E) \Big\} .
+\end{aligned}
+\]
+
+It vanishes if the two inner masses are equal or if the outer orbit is
+circular.
+
+\emph{Three nested orbits} (four bodies or more), \(l\) inside \(k\)
+inside \(K\), also of octupole order \citep{hamers},
+with
+\(S = j_l^2 \mathbf 1 - \mathbf j_l \mathbf j_l + 5\,\mathbf e_l \mathbf e_l\):
+
+\[
+\begin{aligned}
+\Phi_{lkK} = \pm \frac{3}{32} \frac{G M' \mu_l\, c_{lk}\, a_l^2 a_k}{A^4 J^5} \Big\{ &
+3 \big[ 2\, \mathbf E \cdot S \mathbf e_k + (\mathbf e_k \cdot \mathbf E)\, \mathrm{tr}\, S \big] \\
+& - 15 \big[ 2 (\mathbf e_k \cdot \hat{\mathbf N})\, \hat{\mathbf N} \cdot S \mathbf E
++ (\mathbf e_k \cdot \mathbf E)\, \hat{\mathbf N} \cdot S \hat{\mathbf N} \big] \Big\} ,
+\end{aligned}
+\]
+
+where \(c_{lk} = -m_2 / M_k\) if \(l\) is on the inner side of \(k\) and
+\(+m_1 / M_k\) if it is on the outer one.
+
+\emph{1PN precession} (optional), of each orbit as if it joined two
+point masses, up to a constant:
+
+\[
+\Phi_{1PN} = -\frac{3 G^2 M_k^2 \mu_k}{c^2 a^2 j} .
+\]
+
+\emph{Oblateness} (optional, only \(J_2\)) of a body of mass \(m_o\),
+for each orbit that contains it, with \(M'\) the mass on the opposite
+side:
+
+\[
+\Phi_{J_2} = \frac{G m_o M' J_2 R^2}{4 a^3}
+\left[ \frac{1}{j^3} - \frac{3 (\mathbf j \cdot \mathbf k)^2}{j^5} \right] .
+\]
+
+\subsection{Equations of motion}\label{sec:8.2}
+
+With \(H\) the sum of these terms and
+\(\Lambda = \mu_k \sqrt{G M_k a}\), each orbit obeys the Milankovitch
+equations \citep{tremaine}
+
+\[
+\begin{aligned}
+\frac{d \mathbf j}{dt} &= -\frac{1}{\Lambda} \left( \mathbf j \times \frac{\partial H}{\partial \mathbf j}
++ \mathbf e \times \frac{\partial H}{\partial \mathbf e} \right) , \\
+\frac{d \mathbf e}{dt} &= -\frac{1}{\Lambda} \left( \mathbf j \times \frac{\partial H}{\partial \mathbf e}
++ \mathbf e \times \frac{\partial H}{\partial \mathbf j} \right) .
+\end{aligned}
+\]
+
+The gradients are not written in the code: they are obtained from \(H\)
+by automatic differentiation. The equations conserve
+\(\mathbf j \cdot \mathbf e = 0\), \(j^2 + e^2 = 1\), \(H\) and, without
+oblate bodies, the total angular momentum
+\(\sum_k \Lambda_k \mathbf j_k\).
+
+They describe the von Zeipel-Lidov-Kozai (ZLK) cycles, on the quadrupole
+time scale
+
+\[
+t_{ZLK} = \frac{1}{n_k} \frac{M_k}{M'} \left( \frac{A}{a} \right)^3
+\]
+
+up to a factor \((1 - E^2)^{3/2}\), with \(n_k\) the mean motion of the
+inner orbit. In the quadrupole test-particle limit, an initially
+circular orbit with mutual inclination \(i_0\) reaches
+
+\[
+e_{max} = \sqrt{1 - \tfrac{5}{3} \cos^2 i_0} .
+\]
+
+\subsection{Averaging the inner orbit only}\label{sec:8.3}
+
+\texttt{SinglyAveragedTriple} integrates the outer orbit \(\mathbf r_2\)
+itself. With \(\mathbf u = \mathbf r_2 / r_2\), \(M_{12} = m_0 + m_1\),
+\(\mu_1 = m_0 m_1 / M_{12}\), \(\mu_2 = M_{12} m_2 / M\) and \(M\) the
+total mass,
+
+\[
+\begin{aligned}
+\Phi_2 &= -\frac{G \mu_1 m_2 a_1^2}{4 r_2^3} \left[ 1 - 6 e_1^2 - 3 (\mathbf j_1 \cdot \mathbf u)^2 + 15 (\mathbf e_1 \cdot \mathbf u)^2 \right] , \\
+\Phi_3 &= \frac{5}{16} \frac{G \mu_1 m_2 (m_0 - m_1) a_1^3}{M_{12} r_2^4} (\mathbf e_1 \cdot \mathbf u)
+\left[ 3 - 24 e_1^2 + 35 (\mathbf e_1 \cdot \mathbf u)^2 - 15 (\mathbf j_1 \cdot \mathbf u)^2 \right] , \\
+\ddot{\mathbf r}_2 &= -\frac{G M}{r_2^3} \mathbf r_2 - \frac{1}{\mu_2} \frac{\partial \Phi}{\partial \mathbf r_2} .
+\end{aligned}
+\]
+
+It keeps the terms that depend on the phase of the outer orbit, such as
+the evection.
+
+\subsection{Validity}\label{sec:8.4}
+
+With \(q = M' / M_k\) and \(\varpi = A (1 - E) / a\), a warning is given
+if any of these limits is exceeded in the output:
+
+{\small
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.45}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.43}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.12}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Measure
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Expression
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Limit
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Hierarchy, \(q \le 5\) \citep{mardling} &
+\(\dfrac{2.8}{\varpi} \left[ \dfrac{(1 + q)(1 + E)}{\sqrt{1 - E}} \right]^{2/5} \left( 1 - \dfrac{0.3\,i}{\pi} \right)\)
+& 1 \\
+Hierarchy, \(q > 5\) (0.4 Hill radii at the outer pericentre) &
+\(\dfrac{(3 q)^{1/3}}{0.4\,\varpi}\) & 1 \\
+Average over the outer orbit \citep{luo} &
+\(\dfrac{1}{j} \dfrac{M'}{\sqrt{M_k M_K}} \left[ \dfrac{a}{A (1 - E^2)} \right]^{3/2}\)
+& 0.1 \\
+Average over the inner orbit \citep{antonini} &
+\(\dfrac{5 \pi q}{\varpi^3 j}\) & 0.2 \\
+Pericentre inside an oblate body & \(\dfrac{R}{a (1 - e)}\) & 1 \\
+\end{longtable}}
+
+\(M_K\) is the total mass of the outer orbit and \(i\) the mutual
+inclination. The limits of the two averages were calibrated against
+direct integrations. Mean-motion resonances are not described and are
+not looked for.
+
+\section{Variational equations and chaos indicators}\label{sec:9}
+
+\noindent\emph{Code:} \path{src/exotides/analysis/variational.py},
+\path{src/exotides/analysis/_autodiff.py}.
+
+A small deviation \(\boldsymbol\delta\) from a solution evolves as
+
+\[
+\dot{\boldsymbol\delta} = \frac{\partial \mathbf f}{\partial \mathbf y}\, \boldsymbol\delta .
+\]
+
+The Jacobian is not written down: each number of the right-hand side
+carries its derivative along \(\boldsymbol\delta\), and every operation
+applies its differentiation rule. The indicators are, with \(t_0\) the
+initial time:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Largest Lyapunov exponent}, estimated at time \(t\) as
+  \(\ln \vert \boldsymbol\delta(t) \vert / (t - t_0)\) for a deviation
+  of unit initial size. With \(k\) deviations kept orthonormal by a QR
+  decomposition at regular intervals, the accumulated logarithms of the
+  diagonal of R give the first \(k\) exponents \citep{benettin}.
+\item
+  \textbf{FLI} \citep{froeschle}: the maximum of
+  \(\ln \vert \boldsymbol\delta \vert\) up to \(t\).
+\item
+  \textbf{MEGNO} \citep{cincotta}:
+\end{itemize}
+
+\[
+Y(t) = \frac{2}{t - t_0} \int_{t_0}^{t} \frac{\boldsymbol\delta \cdot \dot{\boldsymbol\delta}}{\boldsymbol\delta \cdot \boldsymbol\delta}\, (s - t_0)\, ds , \qquad
+\langle Y \rangle (t) = \frac{1}{t - t_0} \int_{t_0}^{t} Y(s)\, ds .
+\]
+
+The average tends to 2 for quasi-periodic orbits and grows as
+\(\lambda (t - t_0) / 2\) for chaotic ones, with \(\lambda\) the largest
+exponent. The integral of \(Y\)'s definition is one more state variable,
+and does not depend on the size of \(\boldsymbol\delta\); the average
+\(\langle Y \rangle\) is computed with the trapezoidal rule on the
+output times.
+
+\section{What is neglected}\label{sec:10}
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Spins and tides.} Spin axes are fixed, both for the zonal
+  harmonics and for Lense-Thirring. There are no tidal forces or
+  dissipation.
+\item
+  \textbf{Gravitational radiation} and any other term beyond 1PN.
+\item
+  \textbf{Cross terms} between relativity and oblateness, between two
+  oblate bodies and between two spins.
+\item
+  \textbf{Harmonics that depend on the longitude} (\(C_{22}\), \ldots),
+  which need the rotation angle of the body.
+\item
+  \textbf{Contact.} A collision ends the integration; bodies do not
+  merge or bounce.
+\item
+  \textbf{In the averaged models}, also: orders above the octupole,
+  zonal harmonics other than \(J_2\), 1PN terms between different
+  orbits, and resonances.
+\end{itemize}
+
+\begin{thebibliography}{99}
+\small
+\bibitem[Abad et al.(2012)]{abad} Abad, A., Barrio, R., Blesa, F., \& Rodríguez, M. (2012). Algorithm 924: TIDES, a Taylor series integrator for differential equations. \emph{ACM Transactions on Mathematical Software}, 39(1), 5. \doi{10.1145/2382585.2382590}
+
+\bibitem[Anderson et al.(1975)]{anderson} Anderson, J. D., Esposito, P. B., Martin, W., Thornton, C. L., \& Muhleman, D. O. (1975). Experimental test of general relativity using time-delay data from Mariner 6 and Mariner 7. \emph{The Astrophysical Journal}, 200, 221. \doi{10.1086/153779}
+
+\bibitem[Antonini \& Perets(2012)]{antonini} Antonini, F., \& Perets, H. B. (2012). Secular evolution of compact binaries near massive black holes: gravitational wave sources and other exotica. \emph{The Astrophysical Journal}, 757, 27. \doi{10.1088/0004-637X/757/1/27}
+
+\bibitem[Barker \& O'Connell(1975)]{barker} Barker, B. M., \& O'Connell, R. F. (1975). Gravitational two-body problem with arbitrary masses, spins, and quadrupole moments. \emph{Physical Review D}, 12, 329--335. \doi{10.1103/PhysRevD.12.329}
+
+\bibitem[Benettin et al.(1980)]{benettin} Benettin, G., Galgani, L., Giorgilli, A., \& Strelcyn, J.-M. (1980). Lyapunov characteristic exponents for smooth dynamical systems and for Hamiltonian systems; a method for computing all of them. \emph{Meccanica}, 15, 9--30. \doi{10.1007/BF02128236}
+
+\bibitem[Cincotta \& Simó(2000)]{cincotta} Cincotta, P. M., \& Simó, C. (2000). Simple tools to study global dynamics in non-axisymmetric galactic potentials -- I. \emph{Astronomy and Astrophysics Supplement Series}, 147, 205--228. \doi{10.1051/aas:2000108}
+
+\bibitem[Domingos et al.(2006)]{domingos} Domingos, R. C., Winter, O. C., \& Yokoyama, T. (2006). Stable satellites around extrasolar giant planets. \emph{Monthly Notices of the Royal Astronomical Society}, 373, 1227--1234. \doi{10.1111/j.1365-2966.2006.11104.x}
+
+\bibitem[Einstein et al.(1938)]{einstein} Einstein, A., Infeld, L., \& Hoffmann, B. (1938). The gravitational equations and the problem of motion. \emph{Annals of Mathematics}, 39, 65--100. \doi{10.2307/1968714}
+
+\bibitem[Ford et al.(2000)]{ford} Ford, E. B., Kozinsky, B., \& Rasio, F. A. (2000). Secular evolution of hierarchical triple star systems. \emph{The Astrophysical Journal}, 535, 385--401 (erratum: 605, 966). \doi{10.1086/308815}
+
+\bibitem[Froeschlé et al.(1997)]{froeschle} Froeschlé, C., Lega, E., \& Gonczi, R. (1997). Fast Lyapunov indicators. Application to asteroidal motion. \emph{Celestial Mechanics and Dynamical Astronomy}, 67, 41--62. \doi{10.1023/A:1008276418601}
+
+\bibitem[Hamers \& Portegies Zwart(2016)]{hamers} Hamers, A. S., \& Portegies Zwart, S. F. (2016). Secular dynamics of hierarchical multiple systems composed of nested binaries, with an arbitrary number of bodies and arbitrary hierarchical structure. \emph{Monthly Notices of the Royal Astronomical Society}, 459, 2827--2874. \doi{10.1093/mnras/stw784}
+
+\bibitem[Hida et al.(2001)]{hida} Hida, Y., Li, X. S., \& Bailey, D. H. (2001). Algorithms for quad-double precision floating point arithmetic. \emph{Proceedings of the 15th IEEE Symposium on Computer Arithmetic}, 155--162. \doi{10.1109/ARITH.2001.930115}
+
+\bibitem[Jorba \& Zou(2005)]{jorba} Jorba, À., \& Zou, M. (2005). A software package for the numerical integration of ODEs by means of high-order Taylor methods. \emph{Experimental Mathematics}, 14, 99--117. \doi{10.1080/10586458.2005.10128904}
+
+\bibitem[Liu et al.(2015)]{liu} Liu, B., Muñoz, D. J., \& Lai, D. (2015). Suppression of extreme orbital evolution in triple systems with short-range forces. \emph{Monthly Notices of the Royal Astronomical Society}, 447, 747--764. \doi{10.1093/mnras/stu2396}
+
+\bibitem[Luo et al.(2016)]{luo} Luo, L., Katz, B., \& Dong, S. (2016). Double-averaging can fail to characterize the long-term evolution of Lidov--Kozai cycles and derivation of an analytical correction. \emph{Monthly Notices of the Royal Astronomical Society}, 458, 3060--3074. \doi{10.1093/mnras/stw475}
+
+\bibitem[Mardling \& Aarseth(2001)]{mardling} Mardling, R. A., \& Aarseth, S. J. (2001). Tidal interactions in star cluster simulations. \emph{Monthly Notices of the Royal Astronomical Society}, 321, 398--420. \doi{10.1046/j.1365-8711.2001.03974.x}
+
+\bibitem[Mikkola \& Tanikawa(1999)]{mikkola} Mikkola, S., \& Tanikawa, K. (1999). Algorithmic regularization of the few-body problem. \emph{Monthly Notices of the Royal Astronomical Society}, 310, 745--749. \doi{10.1046/j.1365-8711.1999.02982.x}
+
+\bibitem[Naoz et al.(2013)]{naoz} Naoz, S., Farr, W. M., Lithwick, Y., Rasio, F. A., \& Teyssandier, J. (2013). Secular dynamics in hierarchical three-body systems. \emph{Monthly Notices of the Royal Astronomical Society}, 431, 2155--2171. \doi{10.1093/mnras/stt302}
+
+\bibitem[Newhall et al.(1983)]{newhall} Newhall, X. X., Standish, E. M., \& Williams, J. G. (1983). DE 102: a numerically integrated ephemeris of the Moon and planets spanning forty-four centuries. \emph{Astronomy and Astrophysics}, 125, 150--167.
+
+\bibitem[Preto \& Tremaine(1999)]{preto} Preto, M., \& Tremaine, S. (1999). A class of symplectic integrators with adaptive time step for separable Hamiltonian systems. \emph{The Astronomical Journal}, 118, 2532--2541. \doi{10.1086/301102}
+
+\bibitem[Stiefel \& Scheifele(1971)]{stiefel} Stiefel, E. L., \& Scheifele, G. (1971). \emph{Linear and Regular Celestial Mechanics}. Springer.
+
+\bibitem[Tremaine et al.(2009)]{tremaine} Tremaine, S., Touma, J., \& Namouni, F. (2009). Satellite dynamics on the Laplace surface. \emph{The Astronomical Journal}, 137, 3706--3717. \doi{10.1088/0004-6256/137/3/3706}
+
+\end{thebibliography}
+
+\end{document}
